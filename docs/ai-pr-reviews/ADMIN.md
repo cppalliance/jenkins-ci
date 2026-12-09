@@ -59,7 +59,7 @@ How it works: [ARCHITECTURE.md](ARCHITECTURE.md). For users: [USERS.md](USERS.md
 **Build ended `NOT_BUILT`.** On purpose; the build description says why: not opted in, other org, draft, closed, already reviewed at this commit, no new problems in the new commits, or superseded by a newer commit. The console log shows which opt-in check matched and the scope (`full` or `incremental`).
 
 **Build failed.** An email goes to jenkins@cppalliance.org. In the console log:
-- `model request failed with HTTP 401` → pod key wrong. `502/504` or a timeout → pod down or still starting.
+- `model request to ... failed with HTTP 401` → pod key wrong. `502/504` or `000` → pod down, still starting, or timed out. `524` → Cloudflare's ~100s first-byte timeout (requests stream SSE so long reasoning never hits 524 once tokens start flowing; a 524 now means prefill itself was queued behind heavy load).
 - `HTTP 400` mentioning context length or `max_model_len` → lower `MAX_CONTEXT_CHARS` in the Jenkinsfile. About 3.5 characters per token for code; leave room for `MAX_TOKENS`.
 - `gh: ... HTTP 403` / rate limit → the bot token lacks access or is rate limited.
 - `the model returned no review text` → nothing was posted. The log shows `finish_reason` and token counts, with a likely cause. `finish_reason: length` means the model used all of `MAX_TOKENS` (usually thinking) before answering: raise `MAX_TOKENS`. An empty review is always treated as an error.

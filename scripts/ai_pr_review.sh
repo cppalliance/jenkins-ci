@@ -280,25 +280,83 @@ if [[ -n $LAST_SHA ]]; then
 fi
 
 # --rawfile, not --arg: the context can exceed the shell's argument size limit.
+# stream: true is required because RunPod's proxy sits behind Cloudflare, which kills
+# non-streaming requests with HTTP 524 if no bytes arrive within ~100 seconds (and the
+# pod's own nginx has proxy_read_timeout 600s). Streaming sends SSE chunks every few
+# milliseconds as the model thinks, keeping every proxy hop alive.
 jq -n --arg model "$MODEL" --arg max "$MAX_TOKENS" \
       --rawfile sys "$PROMPT_FILE" --arg extra "$EXTRA" --rawfile ctx "$CTX" \
-  '{model: $model, temperature: 0.2,
+  '{model: $model, temperature: 0.2, stream: true,
+    stream_options: {include_usage: true},
     messages: [{role: "system", content: ($sys + (if $extra == "" then "" else "\n" + $extra end))},
                {role: "user", content: $ctx}]}
    + (if $max == "" then {} else {max_tokens: ($max | tonumber)} end)' \
   > "$WORK/request.json"
-log "requesting review (max_tokens: ${MAX_TOKENS:-none})"
+log "requesting review (stream: true, max_tokens: ${MAX_TOKENS:-none})"
 
-status=$(curl -sS -o "$WORK/response.json" -w '%{http_code}' --max-time "$MODEL_TIMEOUT" \
+curl_rc=0
+status=$(curl -sS -N -o "$WORK/response.raw" -w '%{http_code}' --max-time "$MODEL_TIMEOUT" \
   "${AUTH[@]}" -H "Content-Type: application/json" \
-  --data-binary @"$WORK/request.json" "$BASE_URL/v1/chat/completions") || true
+  --data-binary @"$WORK/request.json" "$BASE_URL/v1/chat/completions") || curl_rc=$?
 if [[ $status != 200 ]]; then
   # status 000 = no HTTP response at all (connection refused, DNS, timeout)
-  log "model request to $BASE_URL failed with HTTP ${status:-000}:"
+  log "model request to $BASE_URL failed with HTTP ${status:-000} (curl exit $curl_rc):"
   [[ ${status:-000} != 000 ]] || log "  (no response: server unreachable, or no reply within MODEL_TIMEOUT=${MODEL_TIMEOUT}s)"
   [[ ${status:-000} != 400 ]] || log "  (400 often means the request didn't fit --max-model-len: lower MAX_CONTEXT_CHARS or MAX_TOKENS)"
-  if [[ -f $WORK/response.json ]]; then head -c 2000 "$WORK/response.json" >&2; echo >&2; fi
+  [[ ${status:-000} != 524 ]] || log "  (524 = Cloudflare ~100s timeout waiting for the first byte; pod may be queued/overloaded or cold)"
+  if [[ -f $WORK/response.raw ]]; then head -c 2000 "$WORK/response.raw" >&2; echo >&2; fi
   exit 1
+fi
+
+# Reassemble SSE stream (`data: {...}` lines ending in `data: [DONE]`) into a single
+# response.json matching the standard non-streaming shape, so all checks below stay simple.
+if grep -q '^data:' "$WORK/response.raw"; then
+  perl -ne 'print $1, "\n" if /^data:\s*(\{.*\})\r?$/' "$WORK/response.raw" |
+  jq -n '
+    reduce inputs as $c (
+      {parts: [], reasoning_len: 0, reasoning_tail: "", finish_reason: null, usage: null, error: null};
+      if $c.error != null then .error = $c.error
+      else
+        ($c.choices[0]?.delta?.content // "") as $dc |
+        ($c.choices[0]?.delta?.reasoning // $c.choices[0]?.delta?.reasoning_content // "") as $dr |
+        (if ($dc | length) > 0 then .parts += [$dc] else . end) |
+        .reasoning_len += ($dr | length) |
+        (if ($dr | length) > 0 then .reasoning_tail = ((.reasoning_tail + $dr) | .[-3000:]) else . end) |
+        (if ($c.choices[0]?.finish_reason // null) != null then .finish_reason = $c.choices[0].finish_reason else . end) |
+        (if $c.usage != null then .usage = $c.usage else . end)
+      end
+    ) |
+    {
+      error: .error,
+      choices: [{
+        message: {
+          content: (.parts | join("")),
+          reasoning: .reasoning_tail
+        },
+        finish_reason: .finish_reason
+      }],
+      usage: .usage,
+      reasoning_chars: .reasoning_len
+    }
+  ' > "$WORK/response.json" \
+    || { log "failed to parse streamed SSE chunks; tail of raw stream:"; tail -c 2000 "$WORK/response.raw" >&2; echo >&2; exit 1; }
+
+  if jq -e '.error != null' "$WORK/response.json" >/dev/null; then
+    log "model stream returned an error:"
+    jq -c '.error' "$WORK/response.json" >&2
+    exit 1
+  fi
+  if (( curl_rc != 0 )) || ! grep -Eq '^data:[[:space:]]*\[DONE\][[:space:]]*$' "$WORK/response.raw"; then
+    log "ERROR: model stream was cut off before [DONE] (curl exit $curl_rc, MODEL_TIMEOUT=${MODEL_TIMEOUT}s). Nothing was posted."
+    tail -c 2000 "$WORK/response.raw" >&2; echo >&2
+    exit 1
+  fi
+else
+  if (( curl_rc != 0 )); then
+    log "ERROR: model response was interrupted (curl exit $curl_rc). Nothing was posted."
+    exit 1
+  fi
+  cp "$WORK/response.raw" "$WORK/response.json"
 fi
 
 jq -r '.choices[0].message.content // ""' "$WORK/response.json" > "$WORK/answer.raw" \
@@ -321,7 +379,13 @@ if ! grep -q '[^[:space:]]' "$WORK/answer"; then
   log "ERROR: the model returned no review text. Nothing was posted."
   log "  finish_reason: $finish; tokens: $usage"
   case $finish in
-    length) log "  Likely cause: it used all of MAX_TOKENS (${MAX_TOKENS:-none}) before writing the answer, probably thinking. Raise MAX_TOKENS in the Jenkinsfile." ;;
+    length)
+      if [[ -n $MAX_TOKENS ]]; then
+        log "  Likely cause: it used all of MAX_TOKENS ($MAX_TOKENS) before writing the answer, probably thinking. Raise MAX_TOKENS in the Jenkinsfile."
+      else
+        log "  Likely cause: thinking filled the entire remaining --max-model-len context window before writing an answer."
+      fi
+      ;;
     stop)   log "  Likely cause: the model chose to say nothing. Check the prompt, and that the server's reasoning parser isn't swallowing the answer." ;;
     *)      log "  Likely cause: unexpected server response; see below." ;;
   esac
