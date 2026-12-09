@@ -66,7 +66,7 @@ The model reads code, it doesn't build or run it. The diff plus the full changed
 ### Controlling the output
 
 - **Wording and focus:** edit `scripts/ai_pr_review_prompt.md`. It currently asks for real problems only, at most 10 issues, under 500 words.
-- **Hard length cap:** `MAX_TOKENS` in the Jenkinsfile.
+- **Runaway guard:** `MAX_TOKENS` in the Jenkinsfile caps everything the model generates, thinking included. It is set well above a normal review, so it only stops a model that loops. It does not control the review's length; the prompt does.
 - **Which repositories:** the three opt-in methods above.
 - **When:** the trigger filter in `config.xml`, and `INCREMENTAL_MODE` in the script.
 

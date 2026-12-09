@@ -28,9 +28,12 @@
 #   SKIP_OPT_IN        1 = review even if the repository has not opted in
 #   MODEL              model name; default: first model listed by /v1/models
 #   PROMPT_FILE        system prompt; default: ai_pr_review_prompt.md beside this script
-#   MAX_CONTEXT_CHARS  total size of diff + files sent (default 150000, roughly 40-50k tokens)
+#   MAX_CONTEXT_CHARS  total size of diff + files sent, in characters (default 150000, ~40-50k tokens)
 #   MAX_FILE_CHARS     don't send the full contents of a file bigger than this (default 40000)
-#   MAX_TOKENS         cap on the length of the model's reply (default 2000)
+#   MAX_TOKENS         runaway guard: cap on everything the model generates, thinking
+#                      AND answer (default 64000). Set to empty to send no cap at all.
+#                      The review's length is set by the prompt, not by this.
+#   MODEL_TIMEOUT      seconds to wait for the model's reply (default 2700)
 #   DRY_RUN            1 = print the review instead of posting it
 #
 # Exit codes: 0 posted (or printed), 78 skipped on purpose, anything else is an error.
@@ -56,7 +59,9 @@ AI_REVIEW_FILE=${AI_REVIEW_FILE:-.github/ai-review}
 AI_REVIEW_REPOS=${AI_REVIEW_REPOS:-}
 MAX_CONTEXT_CHARS=${MAX_CONTEXT_CHARS:-150000}
 MAX_FILE_CHARS=${MAX_FILE_CHARS:-40000}
-MAX_TOKENS=${MAX_TOKENS:-2000}
+MODEL_TIMEOUT=${MODEL_TIMEOUT:-2700}
+MAX_TOKENS=${MAX_TOKENS-64000}   # unset -> 64000; set but empty -> no cap
+[[ -z $MAX_TOKENS || $MAX_TOKENS =~ ^[0-9]+$ ]] || { echo "MAX_TOKENS must be a number or empty" >&2; exit 1; }
 BASE_URL=${POD_URL%/}
 BASE_URL=${BASE_URL%/v1}
 
@@ -267,32 +272,54 @@ if [[ -n $LAST_SHA ]]; then
 fi
 
 # --rawfile, not --arg: the context can exceed the shell's argument size limit.
-jq -n --arg model "$MODEL" --argjson max "$MAX_TOKENS" \
+jq -n --arg model "$MODEL" --arg max "$MAX_TOKENS" \
       --rawfile sys "$PROMPT_FILE" --arg extra "$EXTRA" --rawfile ctx "$CTX" \
-  '{model: $model, max_tokens: $max, temperature: 0.2,
+  '{model: $model, temperature: 0.2,
     messages: [{role: "system", content: ($sys + (if $extra == "" then "" else "\n" + $extra end))},
-               {role: "user", content: $ctx}]}' \
+               {role: "user", content: $ctx}]}
+   + (if $max == "" then {} else {max_tokens: ($max | tonumber)} end)' \
   > "$WORK/request.json"
+log "requesting review (max_tokens: ${MAX_TOKENS:-none})"
 
-status=$(curl -sS -o "$WORK/response.json" -w '%{http_code}' --max-time 900 \
+status=$(curl -sS -o "$WORK/response.json" -w '%{http_code}' --max-time "$MODEL_TIMEOUT" \
   "${AUTH[@]}" -H "Content-Type: application/json" \
   --data-binary @"$WORK/request.json" "$BASE_URL/v1/chat/completions") || true
 if [[ $status != 200 ]]; then
   # status 000 = no HTTP response at all (connection refused, DNS, timeout)
   log "model request to $BASE_URL failed with HTTP ${status:-000}:"
+  [[ ${status:-000} != 000 ]] || log "  (no response: server unreachable, or no reply within MODEL_TIMEOUT=${MODEL_TIMEOUT}s)"
+  [[ ${status:-000} != 400 ]] || log "  (400 often means the request didn't fit --max-model-len: lower MAX_CONTEXT_CHARS or MAX_TOKENS)"
   if [[ -f $WORK/response.json ]]; then head -c 2000 "$WORK/response.json" >&2; echo >&2; fi
   exit 1
 fi
 
-# Drop any inline <think>...</think> reasoning; keep the answer.
 jq -r '.choices[0].message.content // ""' "$WORK/response.json" > "$WORK/answer.raw" \
   || { log "model response is not the expected JSON:"; head -c 2000 "$WORK/response.json" >&2; echo >&2; exit 1; }
-perl -0pe 's/<think>.*?<\/think>\s*//s' "$WORK/answer.raw" > "$WORK/answer"
-if [[ ! -s $WORK/answer ]]; then
-  log "model returned an empty answer:"; head -c 2000 "$WORK/response.json" >&2; echo >&2
+# Drop inline <think>...</think> reasoning, including a <think> block that was cut off
+# before it closed. (vLLM usually returns reasoning separately, in reasoning_content.)
+perl -0pe 's/<think>.*?<\/think>\s*//sg; s/<think>.*//s' "$WORK/answer.raw" > "$WORK/answer"
+
+finish=$(jq -r '.choices[0].finish_reason // "unknown"' "$WORK/response.json")
+usage=$(jq -r '"prompt \(.usage.prompt_tokens // "?"), completion \(.usage.completion_tokens // "?")"
+  + (if .usage.completion_tokens_details.reasoning_tokens then
+       " (reasoning \(.usage.completion_tokens_details.reasoning_tokens))" else "" end)
+  + ", reasoning returned: "
+  + (if ((.choices[0].message.reasoning_content // .choices[0].message.reasoning // "") | length) > 0
+     then "yes" else "no" end)' "$WORK/response.json")
+log "finish_reason: $finish; tokens: $usage"
+
+# An empty review is never a valid result: fail the build, post nothing.
+if ! grep -q '[^[:space:]]' "$WORK/answer"; then
+  log "ERROR: the model returned no review text. Nothing was posted."
+  log "  finish_reason: $finish; tokens: $usage"
+  case $finish in
+    length) log "  Likely cause: it used all of MAX_TOKENS (${MAX_TOKENS:-none}) before writing the answer, probably thinking. Raise MAX_TOKENS in the Jenkinsfile." ;;
+    stop)   log "  Likely cause: the model chose to say nothing. Check the prompt, and that the server's reasoning parser isn't swallowing the answer." ;;
+    *)      log "  Likely cause: unexpected server response; see below." ;;
+  esac
+  log "  Start of the raw response:"; head -c 2000 "$WORK/response.json" >&2; echo >&2
   exit 1
 fi
-finish=$(jq -r '.choices[0].finish_reason // ""' "$WORK/response.json")
 
 if [[ -n $LAST_SHA ]] && grep -q NO_ISSUES "$WORK/answer" && (( $(wc -w < "$WORK/answer") <= 3 )); then
   skip "no new problems in ${LAST_SHA:0:7}..${HEAD_SHA:0:7}"
@@ -315,7 +342,7 @@ fi
   echo
   head -c 60000 "$WORK/answer"
   echo
-  if [[ $finish == length ]]; then echo; echo "_(reply was cut off at the length limit)_"; fi
+  if [[ $finish == length ]]; then echo; echo "_(this review is incomplete: the model hit its output limit, MAX_TOKENS)_"; fi
   echo
   echo "---"
   echo "<sub>Automated review by \`$MODEL\` at ${HEAD_SHA:0:7}. Saw the diff plus full contents of $included of $total_files changed files. It can be wrong.</sub>"

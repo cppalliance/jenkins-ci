@@ -62,7 +62,8 @@ How it works: [ARCHITECTURE.md](ARCHITECTURE.md). For users: [USERS.md](USERS.md
 - `model request failed with HTTP 401` → pod key wrong. `502/504` or a timeout → pod down or still starting.
 - `HTTP 400` mentioning context length or `max_model_len` → lower `MAX_CONTEXT_CHARS` in the Jenkinsfile. About 3.5 characters per token for code; leave room for `MAX_TOKENS`.
 - `gh: ... HTTP 403` / rate limit → the bot token lacks access or is rate limited.
-- `model returned an empty answer` → often a reasoning model that spent `MAX_TOKENS` thinking. Raise `MAX_TOKENS`, or turn thinking off on the vLLM side.
+- `the model returned no review text` → nothing was posted. The log shows `finish_reason` and token counts, with a likely cause. `finish_reason: length` means the model used all of `MAX_TOKENS` (usually thinking) before answering: raise `MAX_TOKENS`. An empty review is always treated as an error.
+- Every build logs `finish_reason` and token usage (prompt, completion, reasoning) right after the model call, so you can see how close reviews come to `MAX_TOKENS`.
 
 **Run it by hand** (outside Jenkins, prints instead of posting):
 ```bash

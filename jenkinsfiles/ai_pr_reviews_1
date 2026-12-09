@@ -28,7 +28,7 @@ pipeline {
     // }
 
     options {
-        timeout(time: 30, unit: 'MINUTES')
+        timeout(time: 60, unit: 'MINUTES')   // above MODEL_TIMEOUT, so the script reports a slow model itself
     }
 
     environment {
@@ -41,9 +41,19 @@ pipeline {
         AI_REVIEW_REPOS = '^(foobar|kites|json)$'
 
         // --- Size limits (see scripts/ai_pr_review.sh) ---
-        MAX_CONTEXT_CHARS = '150000'   // diff + full files sent to the model; keep under the pod's --max-model-len
-        MAX_FILE_CHARS = '40000'       // larger files are sent as diff only
-        MAX_TOKENS = '2000'            // cap on the length of the review
+        // These are CHARACTERS, not tokens. Code averages ~3-4 characters per token, ~2.5 in the worst case.
+        // Pod: --max-model-len 393216 tokens, shared by the prompt AND the reply (MAX_TOKENS).
+        //   393216 - 64000 (MAX_TOKENS) - ~2000 (system prompt) = ~327000 tokens for the context
+        //   800000 chars / 2.5 (worst case) = 320000 tokens -> fits even for very dense code.
+        // If it ever overflows, the pod answers HTTP 400; the build fails cleanly and posts nothing.
+        // Compare chars vs the "tokens: prompt N" line in the build log to calibrate.
+        MAX_CONTEXT_CHARS = '800000'   // diff + full files sent to the model
+        MAX_FILE_CHARS = '200000'      // a single larger file is sent as diff only
+        MODEL_TIMEOUT = '2700'         // seconds to wait for the model's reply (45 min)
+        // Runaway guard on everything the model generates: thinking AND answer.
+        // A normal review stops well below this; it only matters if the model loops.
+        // The review's length is set by the prompt, not by this. '' = no cap.
+        MAX_TOKENS = '64000'
     }
 
     stages {
