@@ -62,8 +62,8 @@ AI_REVIEW_REPOS=${AI_REVIEW_REPOS:-}
 MAX_CONTEXT_CHARS=${MAX_CONTEXT_CHARS:-150000}
 MAX_FILE_CHARS=${MAX_FILE_CHARS:-40000}
 MODEL_TIMEOUT=${MODEL_TIMEOUT:-1800}
-# Default to 'high' (effort 50/100 on vLLM, also valid verbatim on OpenRouter).
-REASONING_EFFORT=${REASONING_EFFORT:-high}
+# Default to '75' (same as 'xhigh' on vLLM's 1-100 scale).
+REASONING_EFFORT=${REASONING_EFFORT:-75}
 [[ $REASONING_EFFORT == default ]] && REASONING_EFFORT=""
 BUILD_ACTION=${BUILD_ACTION:-default}
 [[ $BUILD_ACTION == default || $BUILD_ACTION == full ]] || { echo "BUILD_ACTION must be default or full" >&2; exit 1; }
