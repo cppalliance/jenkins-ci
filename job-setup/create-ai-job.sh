@@ -9,7 +9,7 @@
 
 set -xe
 
-ORG=${ORG:-openshift2}                                  # GitHub organization to serve
+ORG=${ORG:-cppalliance}                                  # GitHub organization to serve
 JOB_NAME=${JOB_NAME:-ai_pr_reviews}
 JENKINS_CI_REPO=${JENKINS_CI_REPO:-cppalliance/jenkins-ci}  # where the Jenkinsfile and scripts are read from
 JENKINS_CI_BRANCH=${JENKINS_CI_BRANCH:-master}
