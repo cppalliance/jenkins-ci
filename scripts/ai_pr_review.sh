@@ -31,10 +31,10 @@
 #   MAX_CONTEXT_CHARS  total size of diff + files sent, in characters (default 150000, ~40-50k tokens)
 #   MAX_FILE_CHARS     don't send the full contents of a file bigger than this (default 40000)
 #   MAX_TOKENS         runaway guard: cap on everything the model generates, thinking
-#                      AND answer (default 32000). 'none' (or empty) sends no cap at all.
+#                      AND answer (default 128000). 'none' (or empty) sends no cap at all.
 #                      The review's length is set by the prompt, not by this.
-#   REASONING_EFFORT   'off' (disable thinking), 'low' (default), 'high', 'xhigh', 'max',
-#                      1-100, or 'default' to keep the server's default
+#   REASONING_EFFORT   'low' (25), 'medium' (50, default), 'high' (50), 'xhigh' (75),
+#                      'max' (100), 1-100, 'off', or 'default' (server default)
 #   MODEL_TIMEOUT      seconds to wait for the model's reply (default 1800)
 #   BUILD_ACTION       default = normal; full = ignore earlier reviews, review the whole PR, always post
 #   DRY_RUN            1 = print the review instead of posting it
@@ -63,17 +63,17 @@ AI_REVIEW_REPOS=${AI_REVIEW_REPOS:-}
 MAX_CONTEXT_CHARS=${MAX_CONTEXT_CHARS:-150000}
 MAX_FILE_CHARS=${MAX_FILE_CHARS:-40000}
 MODEL_TIMEOUT=${MODEL_TIMEOUT:-1800}
-# Default to 'low' even if an older cached Jenkinsfile ("Restart from Stage") didn't set it;
-# the pod's own default ('xhigh') can over-think and loop on large diffs.
-REASONING_EFFORT=${REASONING_EFFORT:-low}
+# Default to 'medium' (effort 50/100 on vLLM) even if an older cached Jenkinsfile didn't set it;
+# the pod's own default ('xhigh' = 75) can over-think and loop on large diffs.
+REASONING_EFFORT=${REASONING_EFFORT:-medium}
 [[ $REASONING_EFFORT == default ]] && REASONING_EFFORT=""
 BUILD_ACTION=${BUILD_ACTION:-default}
 [[ $BUILD_ACTION == default || $BUILD_ACTION == full ]] || { echo "BUILD_ACTION must be default or full" >&2; exit 1; }
-MAX_TOKENS=${MAX_TOKENS-32000}   # unset -> 32000; 'none' or empty -> no cap
+MAX_TOKENS=${MAX_TOKENS-128000}  # unset -> 128000; 'none' or empty -> no cap
 [[ $MAX_TOKENS == none ]] && MAX_TOKENS=""
 [[ -z $MAX_TOKENS || $MAX_TOKENS =~ ^[0-9]+$ ]] || { echo "MAX_TOKENS must be a number, or none" >&2; exit 1; }
-if [[ -n $REASONING_EFFORT && ! $REASONING_EFFORT =~ ^(off|none|low|high|xhigh|max|([1-9]|[1-9][0-9]|100))$ ]]; then
-  echo "REASONING_EFFORT must be off, low, high, xhigh, max, 1-100, or default (note: DeepSeek V4.1 vLLM rejects 'medium' and 'minimal')" >&2
+if [[ -n $REASONING_EFFORT && ! $REASONING_EFFORT =~ ^(off|none|low|medium|high|xhigh|max|([1-9]|[1-9][0-9]|100))$ ]]; then
+  echo "REASONING_EFFORT must be off, low, medium, high, xhigh, max, 1-100, or default" >&2
   exit 1
 fi
 BASE_URL=${POD_URL%/}
@@ -325,9 +325,12 @@ run_model_request() {
            elif ($eff | test("^[0-9]+$")) then {reasoning: {effort: "low"}}
            else {reasoning: {effort: $eff}} end)
         else
+          # Note: vLLM deepseek_v41 maps low/high/xhigh/max -> 25/50/75/100 and rejects
+          # the literal string "medium" with HTTP 400, so map medium -> "high" (50).
           (if ($eff == "off" or $eff == "none") then {chat_template_kwargs: {thinking: false, reasoning_effort: "none"}}
-           elif ($eff | test("^[0-9]+$")) then {chat_template_kwargs: {reasoning_effort: ($eff | tonumber)}}
-           else {chat_template_kwargs: {reasoning_effort: $eff}} end)
+           elif $eff == "medium" then {chat_template_kwargs: {thinking: true, reasoning_effort: "high"}}
+           elif ($eff | test("^[0-9]+$")) then {chat_template_kwargs: {thinking: true, reasoning_effort: ($eff | tonumber)}}
+           else {chat_template_kwargs: {thinking: true, reasoning_effort: $eff}} end)
         end)' \
     > "$WORK/request.json"
   log "requesting review (stream: true, reasoning_effort: ${eff:-server-default}, max_tokens: ${max_tok:-none})"
@@ -533,7 +536,7 @@ run_model_request() {
 
   jq -r '.choices[0].message.content // ""' "$WORK/response.json" > "$WORK/answer.raw" \
     || { log "model response is not the expected JSON:"; head -c 2000 "$WORK/response.json" >&2; echo >&2; exit 1; }
-  perl -0pe 's/<think>.*?<\/think>\s*//sg; s/<think>.*//s' "$WORK/answer.raw" > "$WORK/answer"
+  perl -0pe 's/<think>.*?<\/think>\s*//sg; s/^.*?<\/think>\s*//s; s/<think>.*//s' "$WORK/answer.raw" > "$WORK/answer"
 
   finish=$(jq -r '.choices[0].finish_reason // "unknown"' "$WORK/response.json")
   usage=$(jq -r '"prompt \(.usage.prompt_tokens // "?"), completion \(.usage.completion_tokens // "?")"
@@ -554,9 +557,15 @@ run_model_request() {
 }
 
 run_model_request "$REASONING_EFFORT" "$MAX_TOKENS"
-if [[ $MODEL_OUTCOME != ok && $REASONING_EFFORT != off && $REASONING_EFFORT != none ]]; then
-  log "thinking mode ended without an answer ($MODEL_OUTCOME); retrying once with thinking disabled (REASONING_EFFORT=off)..."
-  run_model_request off 4096
+if [[ $MODEL_OUTCOME != ok && $REASONING_EFFORT != 1 && $REASONING_EFFORT != off && $REASONING_EFFORT != none ]]; then
+  # Retry with minimal thinking (effort=1 on vLLM, 'low' on OpenRouter) rather than thinking=false:
+  # on DeepSeek V4.1, thinking=false puts vLLM's parser in CONTENT mode, so if the model still
+  # writes a scratchpad before </think>, vLLM leaks that scratchpad into message.content!
+  # Keeping thinking=true at effort=1 keeps vLLM's parser stripping everything before </think>.
+  fallback_eff=1
+  (( IS_OPENROUTER == 1 )) && fallback_eff=low
+  log "thinking mode ended without an answer ($MODEL_OUTCOME); retrying once with minimal thinking (REASONING_EFFORT=$fallback_eff)..."
+  run_model_request "$fallback_eff" 64000
 fi
 
 # An empty review is never a valid result: fail the build, post nothing.
