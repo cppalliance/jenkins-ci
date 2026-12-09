@@ -31,7 +31,7 @@
 #   MAX_CONTEXT_CHARS  total size of diff + files sent, in characters (default 150000, ~40-50k tokens)
 #   MAX_FILE_CHARS     don't send the full contents of a file bigger than this (default 40000)
 #   MAX_TOKENS         runaway guard: cap on everything the model generates, thinking
-#                      AND answer (default 64000). Set to empty to send no cap at all.
+#                      AND answer (default 64000). 'none' (or empty) sends no cap at all.
 #                      The review's length is set by the prompt, not by this.
 #   MODEL_TIMEOUT      seconds to wait for the model's reply (default 2700)
 #   BUILD_ACTION       default = normal; full = ignore earlier reviews, review the whole PR, always post
@@ -63,8 +63,9 @@ MAX_FILE_CHARS=${MAX_FILE_CHARS:-40000}
 MODEL_TIMEOUT=${MODEL_TIMEOUT:-2700}
 BUILD_ACTION=${BUILD_ACTION:-default}
 [[ $BUILD_ACTION == default || $BUILD_ACTION == full ]] || { echo "BUILD_ACTION must be default or full" >&2; exit 1; }
-MAX_TOKENS=${MAX_TOKENS-64000}   # unset -> 64000; set but empty -> no cap
-[[ -z $MAX_TOKENS || $MAX_TOKENS =~ ^[0-9]+$ ]] || { echo "MAX_TOKENS must be a number or empty" >&2; exit 1; }
+MAX_TOKENS=${MAX_TOKENS-64000}   # unset -> 64000; 'none' or empty -> no cap
+[[ $MAX_TOKENS == none ]] && MAX_TOKENS=""
+[[ -z $MAX_TOKENS || $MAX_TOKENS =~ ^[0-9]+$ ]] || { echo "MAX_TOKENS must be a number, or none" >&2; exit 1; }
 BASE_URL=${POD_URL%/}
 BASE_URL=${BASE_URL%/v1}
 
@@ -325,6 +326,13 @@ if ! grep -q '[^[:space:]]' "$WORK/answer"; then
     *)      log "  Likely cause: unexpected server response; see below." ;;
   esac
   log "  Start of the raw response:"; head -c 2000 "$WORK/response.json" >&2; echo >&2
+  # The END of the reasoning shows whether it was still making progress or going in circles.
+  if jq -e '(.choices[0].message.reasoning_content // .choices[0].message.reasoning // "") | length > 0' \
+       "$WORK/response.json" >/dev/null 2>&1; then
+    log "  End of the model's reasoning (repeating paragraphs here = a loop):"
+    jq -r '(.choices[0].message.reasoning_content // .choices[0].message.reasoning) | .[-3000:]' \
+      "$WORK/response.json" >&2; echo >&2
+  fi
   exit 1
 fi
 

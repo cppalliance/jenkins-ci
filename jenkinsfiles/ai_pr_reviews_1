@@ -53,7 +53,7 @@ pipeline {
         // Runaway guard on everything the model generates: thinking AND answer.
         // A normal review stops well below this; it only matters if the model loops.
         // The review's length is set by the prompt, not by this. '' = no cap.
-        MAX_TOKENS = '64000'
+        MAX_TOKENS = 'none'     // experiment: no cap. Normally '64000'.
     }
 
     stages {
