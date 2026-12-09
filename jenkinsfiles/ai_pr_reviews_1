@@ -45,10 +45,9 @@ pipeline {
         MAX_CONTEXT_CHARS = '250000'   // diff + full files sent to the model (~65k tokens)
         MAX_FILE_CHARS = '80000'       // a single larger file is sent as diff only
         MODEL_TIMEOUT = '1800'         // seconds to wait for the model's reply (30 min)
-        // Overrides the pod's default ('xhigh' = 75). On DeepSeek V4.1 / vLLM (1-100 scale):
-        //   'low' = 25, 'medium' / 'high' = 50, 'xhigh' = 75, 'max' = 100, or an integer '1'..'100'
-        //   (vLLM rejects the literal string 'medium', so the script maps 'medium' -> 'high' = 50)
-        REASONING_EFFORT = 'medium'
+        // Overrides the pod's default ('xhigh' = 75). Values supported directly by both
+        // vLLM (deepseek_v41: low=25, high=50, xhigh=75) and OpenRouter: low, high, xhigh, none.
+        REASONING_EFFORT = 'high'
         // Runaway guard on thinking + answer ('none' = no cap). Must be large enough for
         // thinking to finish (capy#554 used >32k thinking tokens even at 'low').
         MAX_TOKENS = '128000'

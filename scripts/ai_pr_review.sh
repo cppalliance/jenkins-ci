@@ -33,8 +33,7 @@
 #   MAX_TOKENS         runaway guard: cap on everything the model generates, thinking
 #                      AND answer (default 128000). 'none' (or empty) sends no cap at all.
 #                      The review's length is set by the prompt, not by this.
-#   REASONING_EFFORT   'low' (25), 'medium' (50, default), 'high' (50), 'xhigh' (75),
-#                      'max' (100), 1-100, 'off', or 'default' (server default)
+#   REASONING_EFFORT   'low', 'high' (default), 'xhigh', 'max', 1-100, 'none', or 'default'
 #   MODEL_TIMEOUT      seconds to wait for the model's reply (default 1800)
 #   BUILD_ACTION       default = normal; full = ignore earlier reviews, review the whole PR, always post
 #   DRY_RUN            1 = print the review instead of posting it
@@ -63,17 +62,16 @@ AI_REVIEW_REPOS=${AI_REVIEW_REPOS:-}
 MAX_CONTEXT_CHARS=${MAX_CONTEXT_CHARS:-150000}
 MAX_FILE_CHARS=${MAX_FILE_CHARS:-40000}
 MODEL_TIMEOUT=${MODEL_TIMEOUT:-1800}
-# Default to 'medium' (effort 50/100 on vLLM) even if an older cached Jenkinsfile didn't set it;
-# the pod's own default ('xhigh' = 75) can over-think and loop on large diffs.
-REASONING_EFFORT=${REASONING_EFFORT:-medium}
+# Default to 'high' (effort 50/100 on vLLM, also valid verbatim on OpenRouter).
+REASONING_EFFORT=${REASONING_EFFORT:-high}
 [[ $REASONING_EFFORT == default ]] && REASONING_EFFORT=""
 BUILD_ACTION=${BUILD_ACTION:-default}
 [[ $BUILD_ACTION == default || $BUILD_ACTION == full ]] || { echo "BUILD_ACTION must be default or full" >&2; exit 1; }
 MAX_TOKENS=${MAX_TOKENS-128000}  # unset -> 128000; 'none' or empty -> no cap
 [[ $MAX_TOKENS == none ]] && MAX_TOKENS=""
 [[ -z $MAX_TOKENS || $MAX_TOKENS =~ ^[0-9]+$ ]] || { echo "MAX_TOKENS must be a number, or none" >&2; exit 1; }
-if [[ -n $REASONING_EFFORT && ! $REASONING_EFFORT =~ ^(off|none|low|medium|high|xhigh|max|([1-9]|[1-9][0-9]|100))$ ]]; then
-  echo "REASONING_EFFORT must be off, low, medium, high, xhigh, max, 1-100, or default" >&2
+if [[ -n $REASONING_EFFORT && ! $REASONING_EFFORT =~ ^(none|low|high|xhigh|max|([1-9]|[1-9][0-9]|100))$ ]]; then
+  echo "REASONING_EFFORT must be none, low, high, xhigh, max, 1-100, or default" >&2
   exit 1
 fi
 BASE_URL=${POD_URL%/}
@@ -319,18 +317,10 @@ run_model_request() {
                  {role: "user", content: $ctx}]}
      + (if $max == "" then {} else {max_tokens: ($max | tonumber)} end)
      + (if $eff == "" then {}
-        elif $openrouter == 1 then
-          (if ($eff == "off" or $eff == "none") then {reasoning: {effort: "none"}}
-           elif ($eff == "xhigh" or $eff == "max") then {reasoning: {effort: "high"}}
-           elif ($eff | test("^[0-9]+$")) then {reasoning: {effort: "low"}}
-           else {reasoning: {effort: $eff}} end)
-        else
-          # Note: vLLM deepseek_v41 maps low/high/xhigh/max -> 25/50/75/100 and rejects
-          # the literal string "medium" with HTTP 400, so map medium -> "high" (50).
-          (if ($eff == "off" or $eff == "none") then {chat_template_kwargs: {thinking: false, reasoning_effort: "none"}}
-           elif $eff == "medium" then {chat_template_kwargs: {thinking: true, reasoning_effort: "high"}}
-           elif ($eff | test("^[0-9]+$")) then {chat_template_kwargs: {thinking: true, reasoning_effort: ($eff | tonumber)}}
-           else {chat_template_kwargs: {thinking: true, reasoning_effort: $eff}} end)
+        elif $openrouter == 1 then {reasoning: {effort: $eff}}
+        elif $eff == "none" then {chat_template_kwargs: {thinking: false, reasoning_effort: "none"}}
+        elif ($eff | test("^[0-9]+$")) then {chat_template_kwargs: {thinking: true, reasoning_effort: ($eff | tonumber)}}
+        else {chat_template_kwargs: {thinking: true, reasoning_effort: $eff}}
         end)' \
     > "$WORK/request.json"
   log "requesting review (stream: true, reasoning_effort: ${eff:-server-default}, max_tokens: ${max_tok:-none})"
@@ -557,7 +547,7 @@ run_model_request() {
 }
 
 run_model_request "$REASONING_EFFORT" "$MAX_TOKENS"
-if [[ $MODEL_OUTCOME != ok && $REASONING_EFFORT != 1 && $REASONING_EFFORT != off && $REASONING_EFFORT != none ]]; then
+if [[ $MODEL_OUTCOME != ok && $REASONING_EFFORT != 1 && $REASONING_EFFORT != none ]]; then
   # Retry with minimal thinking (effort=1 on vLLM, 'low' on OpenRouter) rather than thinking=false:
   # on DeepSeek V4.1, thinking=false puts vLLM's parser in CONTENT mode, so if the model still
   # writes a scratchpad before </think>, vLLM leaks that scratchpad into message.content!
