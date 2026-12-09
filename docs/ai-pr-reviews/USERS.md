@@ -16,10 +16,9 @@ To turn it off, undo whichever one you used.
 
 ### When it runs
 
-- When a pull request is opened, reopened, or marked **Ready for review**.
-- Not on draft PRs, and not on every new commit.
-
-To get a fresh review after more commits: close and reopen the PR, or convert it to a draft and back to ready.
+- When a pull request is opened (or marked **Ready for review**), it gets one full review.
+- When you push more commits, only the new commits are reviewed, and the bot comments only if it finds a real problem in them. Clean pushes stay quiet.
+- Not on draft PRs.
 
 ### Good to know
 

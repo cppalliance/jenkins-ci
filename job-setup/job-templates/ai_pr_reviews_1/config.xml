@@ -81,7 +81,7 @@
             </org.jenkinsci.plugins.gwt.GenericHeaderVariable>
           </genericHeaderVariables>
           <regexpFilterText>$x_github_event $ACTION $DRAFT</regexpFilterText>
-          <regexpFilterExpression>^pull_request (opened|reopened|ready_for_review) false$</regexpFilterExpression>
+          <regexpFilterExpression>^pull_request (opened|reopened|ready_for_review|synchronize) false$</regexpFilterExpression>
           <printPostContent>false</printPostContent>
           <printContributedVariables>false</printContributedVariables>
           <causeString>$REPO#$PR ($ACTION)</causeString>

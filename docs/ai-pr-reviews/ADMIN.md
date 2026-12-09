@@ -41,7 +41,8 @@ How it works: [ARCHITECTURE.md](ARCHITECTURE.md). For users: [USERS.md](USERS.md
 
 - **Opt a repo in by name:** edit `AI_REVIEW_REPOS` in `jenkinsfiles/ai_pr_reviews_1`, merge. Takes effect on the next build.
 - **Change the prompt:** edit `scripts/ai_pr_review_prompt.md`, merge.
-- **Re-run a review:** job → Build with Parameters → set `REPO` (e.g. `cppalliance/capy`) and `PR`. The opt-in check still applies.
+- **Re-run a review:** job → Build with Parameters → set `REPO` (e.g. `cppalliance/capy`) and `PR`. The opt-in check still applies, and so does the "already reviewed at this commit" check. To force a fresh full review, delete the bot's AI review comments on the PR first; with no marker left, the next run starts over.
+- **One review per PR only:** set `INCREMENTAL_MODE=skip` at the top of `scripts/ai_pr_review.sh`.
 - **Change the model:** set the `MODEL` parameter default, or leave it empty to use whatever the pod serves. To use OpenRouter instead of the pod, set the pod-url credential to `https://openrouter.ai/api`, the pod-key to an OpenRouter key, and `MODEL` to an OpenRouter model id.
 
 ### Debugging
@@ -49,13 +50,13 @@ How it works: [ARCHITECTURE.md](ARCHITECTURE.md). For users: [USERS.md](USERS.md
 **No build appeared.**
 - GitHub → org Settings → Webhooks → the webhook → **Recent Deliveries**. Each delivery shows the response from Jenkins:
   - `"triggered": true` → a build was queued.
-  - `"triggered": false` with a regexp message → the filter dropped it. Expected for anything that is not opened / reopened / ready_for_review on a non-draft PR.
+  - `"triggered": false` with a regexp message → the filter dropped it. Expected for anything that is not opened / reopened / ready_for_review / synchronize on a non-draft PR.
   - 404 or "did not match any job" → wrong token in the URL, or the credential ID differs from `ai-pr-reviews-webhook-token`.
   - Connection error → GitHub can't reach `jenkins2.cppalliance.org:8443`.
   - Empty variables → content type is not `application/json`.
 - **Redeliver** on any delivery replays it. That's the quickest test loop.
 
-**Build ended `NOT_BUILT`.** On purpose; the build description says why (not opted in, other org, draft, closed). The console log shows which opt-in checks ran.
+**Build ended `NOT_BUILT`.** On purpose; the build description says why: not opted in, other org, draft, closed, already reviewed at this commit, no new problems in the new commits, or superseded by a newer commit. The console log shows which opt-in check matched and the scope (`full` or `incremental`).
 
 **Build failed.** An email goes to jenkins@cppalliance.org. In the console log:
 - `model request failed with HTTP 401` → pod key wrong. `502/504` or a timeout → pod down or still starting.
@@ -74,7 +75,9 @@ REPO=openshift2/somerepo PR=12 POD_URL=https://... API_KEY=... GH_TOKEN=$(gh aut
 - **Don't add `triggers {}`, `parameters {}`, or `options { buildDiscarder(...) }` to the Jenkinsfile.** Declarative pipelines write those into the job configuration on each run, replacing the webhook trigger and parameters from `config.xml`. Wrapper options like `timeout` are fine.
 - **The trigger lives in config.xml**, so it works from the first webhook. If the job is ever recreated from the GUI, re-check the Generic Webhook Trigger section against the template.
 - **The bot always posts a new comment.** It never edits: the same bot account posts doc-preview comments, and editing "the last comment" could overwrite one of those.
-- **New commits don't trigger a review** (`synchronize` is not in the filter) to keep noise down. To add it, edit `regexpFilterExpression` in the job's configuration, and the template.
+- **New commits (`synchronize`) are in the trigger filter.** Jobs created before this was added need it added by hand: Configure → Generic Webhook Trigger → Optional filter → Expression: `^pull_request (opened|reopened|ready_for_review|synchronize) false$`.
+- **Follow-ups depend on the hidden marker** at the end of each review comment. Reviews posted before the marker existed don't count, so the next event on such a PR does a full review once.
+- **A model that ignores `NO_ISSUES`** and writes "Looks good!" will post on every push. The check is: the answer contains `NO_ISSUES` and is at most 3 words. If a model is chatty, tighten the wording in the script's `EXTRA` text.
 - **Skipped builds are cheap but visible.** Every non-draft PR opened anywhere in the org creates a short `NOT_BUILT` build. The job keeps the last 1000 builds / 90 days. If that's too cluttered, the topic check could move into the trigger filter (the payload includes `repository.topics`), so non-opted-in repos create no build at all.
 - **`gh` on the agent.** If the `jenkinspool1` agent has no `gh`, the script downloads the latest release into `~/.local/bin` on first use.
 - **Prompt injection.** PR text and code are untrusted. The prompt tells the model to treat them as data, and the job's only power is posting one comment, so the worst case is an odd comment.

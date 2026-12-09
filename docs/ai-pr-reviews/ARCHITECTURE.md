@@ -9,7 +9,7 @@ There is nothing to set up per repository, and no GitHub Actions.
 ```mermaid
 flowchart LR
     A[PR opened in any repo of ORG] --> B[GitHub organization webhook]
-    B --> C[Jenkins: Generic Webhook Trigger<br/>filters: pull_request, opened/reopened/ready, not draft]
+    B --> C[Jenkins: Generic Webhook Trigger<br/>filters: pull_request, opened/reopened/ready/synchronize, not draft]
     C --> D[Job ai_pr_reviews<br/>REPO, PR set]
     D --> E{opted in?}
     E -- no --> F[build ends NOT_BUILT]
@@ -34,7 +34,7 @@ The existing doc-preview jobs are one multibranch job per repository, using the 
 ### One build, step by step
 
 1. **Webhook.** A pull request event arrives at `/generic-webhook-trigger/invoke?token=...`. The token identifies the job. The trigger reads `repository.full_name`, `pull_request.number`, `action`, `pull_request.draft`, and the `X-GitHub-Event` header.
-2. **Filter.** Only `pull_request` events with action `opened`, `reopened`, or `ready_for_review`, on non-draft PRs, start a build. Everything else (pushes, comments, the webhook's ping, new commits on a PR) is dropped without creating a build.
+2. **Filter.** Only `pull_request` events with action `opened`, `reopened`, `ready_for_review`, or `synchronize` (new commits), on non-draft PRs, start a build. Everything else (comments, labels, the webhook's ping, ...) is dropped without creating a build.
 3. **Organization check.** The script skips repositories outside `ORG`. This is how the same job moves from the test org to production: change one parameter.
 4. **Opt-in check.** The repository is reviewed if any one of these is true:
    - it has the GitHub topic `ai-review`
@@ -42,14 +42,22 @@ The existing doc-preview jobs are one multibranch job per repository, using the 
    - its name matches the regex `AI_REVIEW_REPOS` in the Jenkinsfile
 
    Otherwise the build ends as `NOT_BUILT` with the reason in the build description.
-5. **Context.** Through the GitHub API, with no checkout of the reviewed repository:
+5. **First review or follow-up?** Every review comment ends with a hidden marker, `<!-- ai-review-sha: <commit> -->`. The script looks for the newest marker on the PR:
+   - **None:** full review of the whole PR. Always posted.
+   - **Same commit as now:** already reviewed, skip.
+   - **Older commit:** depends on `INCREMENTAL_MODE`, hardcoded at the top of `scripts/ai_pr_review.sh`:
+     - `review` (default): review only the commits since the marked one (GitHub's compare API, `LAST...HEAD`). If history was rewritten (force-push) or a merge commit came in, review the whole PR again instead, because a merge's diff would include unrelated base-branch changes.
+     - `skip`: one review per PR, nothing more.
+
+   A follow-up review is posted **only if the model reports a real problem**. The model is told to answer `NO_ISSUES` otherwise, and the build then ends `NOT_BUILT`. A quiet follow-up leaves no marker, so the next push is compared against the last *posted* review and covers all commits since then.
+6. **Context.** Through the GitHub API, with no checkout of the reviewed repository:
    - PR title, author, base branch, description
-   - the diff (`gh pr diff`)
+   - the diff: the whole PR (`gh pr diff`), or only the new commits for a follow-up
    - the full contents of each changed file at the PR's head commit, so the model sees the code around each change, not only the changed lines
 
    A size budget (`MAX_CONTEXT_CHARS`) keeps this within the model's context window. Lock files, binaries, and files over `MAX_FILE_CHARS` are sent as diff only, and the model is told which files were left out.
-6. **Model.** One request to `/v1/chat/completions`: the prompt file as the system message, the context as the user message, `max_tokens` capping the reply.
-7. **Comment.** The answer is posted as a new PR comment by the bot account, with a footer naming the model and commit.
+7. **Model.** One request to `/v1/chat/completions`: the prompt file as the system message (plus a note for follow-ups), the context as the user message, `max_tokens` capping the reply.
+8. **Comment.** If more commits arrived while the model was working, the build skips; the newer build handles them. Otherwise the answer is posted as a new PR comment by the bot account, with a footer naming the model and commit, and the hidden marker.
 
 ### Why no checkout
 
@@ -60,6 +68,6 @@ The model reads code, it doesn't build or run it. The diff plus the full changed
 - **Wording and focus:** edit `scripts/ai_pr_review_prompt.md`. It currently asks for real problems only, at most 10 issues, under 500 words.
 - **Hard length cap:** `MAX_TOKENS` in the Jenkinsfile.
 - **Which repositories:** the three opt-in methods above.
-- **When:** the trigger filter in `config.xml`.
+- **When:** the trigger filter in `config.xml`, and `INCREMENTAL_MODE` in the script.
 
 All of it is in this repository, so changes are reviewed and versioned like any other code.

@@ -8,7 +8,10 @@
 # 2. Sends the model: PR title/description + the diff + the FULL contents of the changed
 #    files at the PR's head commit, within a size budget. No checkout: everything is read
 #    through the GitHub API with `gh`.
-# 3. Posts the model's answer as a new PR comment.
+#    If the PR was reviewed before (hidden marker in an earlier comment), only the commits
+#    since then are reviewed; see INCREMENTAL_MODE below.
+# 3. Posts the model's answer as a new PR comment. Follow-up reviews are posted only if
+#    the model found a real problem.
 #
 # Required environment:
 #   REPO      owner/name, e.g. cppalliance/capy
@@ -33,6 +36,11 @@
 # Exit codes: 0 posted (or printed), 78 skipped on purpose, anything else is an error.
 
 set -euo pipefail
+
+# After a PR has been reviewed once, what happens when new commits are pushed:
+#   review = review only the new commits; post a comment only if real problems are found
+#   skip   = do nothing; one review per PR
+INCREMENTAL_MODE=review
 
 : "${REPO:?set REPO=owner/name}"
 : "${PR:?set PR=<number>}"
@@ -103,13 +111,42 @@ gh pr view "$PR" --repo "$REPO" \
 [[ $(jq -r .isDraft "$WORK/pr.json") == false ]] || skip "PR is a draft"
 HEAD_SHA=$(jq -r .headRefOid "$WORK/pr.json")
 
+# --- 1b. First review, or new commits since an earlier one? -----------------
+# Every review comment ends with a hidden marker holding the commit it reviewed.
+LAST_SHA=$(gh api --paginate "repos/$REPO/issues/$PR/comments" \
+  --jq '.[].body | select(test("<!-- ai-review-sha: [0-9a-f]{40} -->"))
+        | capture("<!-- ai-review-sha: (?<s>[0-9a-f]{40}) -->").s' | tail -n 1)
+SCOPE=full
+if [[ -n $LAST_SHA ]]; then
+  [[ $LAST_SHA != "$HEAD_SHA" ]] || skip "already reviewed at ${HEAD_SHA:0:7}"
+  [[ $INCREMENTAL_MODE == review ]] || skip "already reviewed at ${LAST_SHA:0:7} (INCREMENTAL_MODE=skip)"
+  # Review just the new commits, unless history was rewritten (force-push) or a
+  # merge commit came in (its diff would include unrelated base-branch changes).
+  read -r cmp_status merges < <(gh api "repos/$REPO/compare/$LAST_SHA...$HEAD_SHA" \
+    --jq '"\(.status) \([.commits[] | select(.parents | length > 1)] | length)"' 2>/dev/null || echo "error 0")
+  if [[ $cmp_status == ahead && $merges == 0 ]]; then
+    SCOPE=incremental
+  else
+    log "since ${LAST_SHA:0:7}: compare=$cmp_status, merge commits=$merges; re-reviewing the whole PR"
+  fi
+fi
+log "scope: $SCOPE${LAST_SHA:+ (previous review at ${LAST_SHA:0:7})}"
+
+if [[ $SCOPE == incremental ]]; then
+  FILES_URL="repos/$REPO/compare/$LAST_SHA...$HEAD_SHA"; FILES_JQ='.files[]'
+  DIFF_CMD=(gh api -H "Accept: application/vnd.github.diff" "$FILES_URL")
+else
+  FILES_URL="repos/$REPO/pulls/$PR/files"; FILES_JQ='.[]'
+  DIFF_CMD=(gh pr diff "$PR" --repo "$REPO")
+fi
+
 # --- 2. The diff ------------------------------------------------------------
-# gh pr diff fails on very large PRs (GitHub refuses diffs over ~20k lines);
-# fall back to stitching together the per-file patches from the files API.
-if ! gh pr diff "$PR" --repo "$REPO" > "$WORK/diff" 2>/dev/null; then
-  log "gh pr diff failed, building diff from per-file patches"
-  gh api --paginate "repos/$REPO/pulls/$PR/files" \
-    --jq '.[] | "--- a/\(.filename)\n+++ b/\(.filename)\n\(.patch // "(no patch: binary or too large)")"' \
+# GitHub refuses very large diffs (over ~20k lines); fall back to stitching
+# together the per-file patches.
+if ! "${DIFF_CMD[@]}" > "$WORK/diff" 2>/dev/null; then
+  log "diff request failed, building diff from per-file patches"
+  gh api --paginate "$FILES_URL" \
+    --jq "$FILES_JQ"' | "--- a/\(.filename)\n+++ b/\(.filename)\n\(.patch // "(no patch: binary or too large)")"' \
     > "$WORK/diff"
 fi
 [[ -s $WORK/diff ]] || skip "empty diff"
@@ -142,9 +179,9 @@ diff_size=$(wc -c < "$WORK/diff")
 } >> "$CTX"
 budget=$(( MAX_CONTEXT_CHARS - $(wc -c < "$CTX") ))
 
-# Changed files that still exist after the PR.
-gh api --paginate "repos/$REPO/pulls/$PR/files" \
-  --jq '.[] | select(.status != "removed") | .filename' > "$WORK/files"
+# Changed files (in the PR, or in the new commits) that still exist.
+gh api --paginate "$FILES_URL" \
+  --jq "$FILES_JQ"' | select(.status != "removed") | .filename' > "$WORK/files"
 total_files=$(wc -l < "$WORK/files")
 included=0
 omitted=()
@@ -188,11 +225,24 @@ if [[ -z ${MODEL:-} ]]; then
 fi
 log "model: $MODEL"
 
+# Later reviews stay quiet unless there's something to say.
+EXTRA=""
+if [[ -n $LAST_SHA ]]; then
+  EXTRA="This pull request was already reviewed at commit ${LAST_SHA:0:7}."
+  if [[ $SCOPE == incremental ]]; then
+    EXTRA+=" The diff shows ONLY the commits added since then (${LAST_SHA:0:7}..${HEAD_SHA:0:7}); review those changes. The full files show the current state, for context."
+  else
+    EXTRA+=" The branch has changed since then (rebased, force-pushed, or merged); the diff is the whole pull request again."
+  fi
+  EXTRA+=" Report only real problems. If there are none, reply with exactly NO_ISSUES and nothing else."
+fi
+
 # --rawfile, not --arg: the context can exceed the shell's argument size limit.
 jq -n --arg model "$MODEL" --argjson max "$MAX_TOKENS" \
-      --rawfile sys "$PROMPT_FILE" --rawfile ctx "$CTX" \
+      --rawfile sys "$PROMPT_FILE" --arg extra "$EXTRA" --rawfile ctx "$CTX" \
   '{model: $model, max_tokens: $max, temperature: 0.2,
-    messages: [{role: "system", content: $sys}, {role: "user", content: $ctx}]}' \
+    messages: [{role: "system", content: ($sys + (if $extra == "" then "" else "\n" + $extra end))},
+               {role: "user", content: $ctx}]}' \
   > "$WORK/request.json"
 
 status=$(curl -sS -o "$WORK/response.json" -w '%{http_code}' --max-time 900 \
@@ -212,9 +262,21 @@ if [[ ! -s $WORK/answer ]]; then
 fi
 finish=$(jq -r '.choices[0].finish_reason // ""' "$WORK/response.json")
 
+if [[ -n $LAST_SHA ]] && grep -q NO_ISSUES "$WORK/answer" && (( $(wc -w < "$WORK/answer") <= 3 )); then
+  skip "no new problems in ${LAST_SHA:0:7}..${HEAD_SHA:0:7}"
+fi
+
 # --- 5. Post it -------------------------------------------------------------
+# If more commits arrived while the model was working, a newer build will handle them.
+now_sha=$(gh pr view "$PR" --repo "$REPO" --json headRefOid --jq .headRefOid)
+[[ $now_sha == "$HEAD_SHA" ]] || skip "superseded by newer commit ${now_sha:0:7}"
+
 {
-  echo "### AI review"
+  if [[ $SCOPE == incremental ]]; then
+    echo "### AI review of new commits (${LAST_SHA:0:7}..${HEAD_SHA:0:7})"
+  else
+    echo "### AI review"
+  fi
   echo
   head -c 60000 "$WORK/answer"
   echo
@@ -222,6 +284,7 @@ finish=$(jq -r '.choices[0].finish_reason // ""' "$WORK/response.json")
   echo
   echo "---"
   echo "<sub>Automated review by \`$MODEL\` at ${HEAD_SHA:0:7}. Saw the diff plus full contents of $included of $total_files changed files. It can be wrong.</sub>"
+  echo "<!-- ai-review-sha: $HEAD_SHA -->"
 } > "$WORK/comment.md"
 
 if [[ ${DRY_RUN:-0} == 1 ]]; then
