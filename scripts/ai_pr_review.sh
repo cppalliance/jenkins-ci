@@ -33,8 +33,8 @@
 #   MAX_TOKENS         runaway guard: cap on everything the model generates, thinking
 #                      AND answer (default 32000). 'none' (or empty) sends no cap at all.
 #                      The review's length is set by the prompt, not by this.
-#   REASONING_EFFORT   'off' (disable thinking), 'low', 'high', 'xhigh', 'max', 1-100,
-#                      or empty to keep the server's default
+#   REASONING_EFFORT   'off' (disable thinking), 'low' (default), 'high', 'xhigh', 'max',
+#                      1-100, or 'default' to keep the server's default
 #   MODEL_TIMEOUT      seconds to wait for the model's reply (default 1800)
 #   BUILD_ACTION       default = normal; full = ignore earlier reviews, review the whole PR, always post
 #   DRY_RUN            1 = print the review instead of posting it
@@ -63,14 +63,17 @@ AI_REVIEW_REPOS=${AI_REVIEW_REPOS:-}
 MAX_CONTEXT_CHARS=${MAX_CONTEXT_CHARS:-150000}
 MAX_FILE_CHARS=${MAX_FILE_CHARS:-40000}
 MODEL_TIMEOUT=${MODEL_TIMEOUT:-1800}
-REASONING_EFFORT=${REASONING_EFFORT:-}
+# Default to 'low' even if an older cached Jenkinsfile ("Restart from Stage") didn't set it;
+# the pod's own default ('xhigh') can over-think and loop on large diffs.
+REASONING_EFFORT=${REASONING_EFFORT:-low}
+[[ $REASONING_EFFORT == default ]] && REASONING_EFFORT=""
 BUILD_ACTION=${BUILD_ACTION:-default}
 [[ $BUILD_ACTION == default || $BUILD_ACTION == full ]] || { echo "BUILD_ACTION must be default or full" >&2; exit 1; }
 MAX_TOKENS=${MAX_TOKENS-32000}   # unset -> 32000; 'none' or empty -> no cap
 [[ $MAX_TOKENS == none ]] && MAX_TOKENS=""
 [[ -z $MAX_TOKENS || $MAX_TOKENS =~ ^[0-9]+$ ]] || { echo "MAX_TOKENS must be a number, or none" >&2; exit 1; }
 if [[ -n $REASONING_EFFORT && ! $REASONING_EFFORT =~ ^(off|none|low|high|xhigh|max|([1-9]|[1-9][0-9]|100))$ ]]; then
-  echo "REASONING_EFFORT must be off, low, high, xhigh, max, 1-100, or empty (note: DeepSeek V4.1 vLLM rejects 'medium' and 'minimal')" >&2
+  echo "REASONING_EFFORT must be off, low, high, xhigh, max, 1-100, or default (note: DeepSeek V4.1 vLLM rejects 'medium' and 'minimal')" >&2
   exit 1
 fi
 BASE_URL=${POD_URL%/}
@@ -286,232 +289,278 @@ if [[ -n $LAST_SHA ]]; then
   EXTRA+=" Report only real problems. If there are none, reply with exactly NO_ISSUES and nothing else."
 fi
 
-# --rawfile, not --arg: the context can exceed the shell's argument size limit.
-# stream: true is required because RunPod's proxy sits behind Cloudflare, which kills
-# non-streaming requests with HTTP 524 if no bytes arrive within ~100 seconds (and the
-# pod's own nginx has proxy_read_timeout 600s). Streaming sends SSE chunks every few
-# milliseconds as the model thinks, keeping every proxy hop alive.
 IS_OPENROUTER=0
 [[ $BASE_URL == *openrouter.ai* ]] && IS_OPENROUTER=1
-jq -n --arg model "$MODEL" --arg max "$MAX_TOKENS" \
-      --arg eff "$REASONING_EFFORT" --argjson openrouter "$IS_OPENROUTER" \
-      --rawfile sys "$PROMPT_FILE" --arg extra "$EXTRA" --rawfile ctx "$CTX" \
-  '{model: $model, temperature: 0.6, stream: true,
-    stream_options: {include_usage: true},
-    messages: [{role: "system", content: ($sys + (if $extra == "" then "" else "\n" + $extra end))},
-               {role: "user", content: $ctx}]}
-   + (if $max == "" then {} else {max_tokens: ($max | tonumber)} end)
-   + (if $eff == "" then {}
-      elif $openrouter == 1 then
-        (if ($eff == "off" or $eff == "none") then {reasoning: {effort: "none"}}
-         elif ($eff == "xhigh" or $eff == "max") then {reasoning: {effort: "high"}}
-         elif ($eff | test("^[0-9]+$")) then {reasoning: {effort: "low"}}
-         else {reasoning: {effort: $eff}} end)
-      else
-        (if ($eff == "off" or $eff == "none") then {chat_template_kwargs: {thinking: false}}
-         elif ($eff | test("^[0-9]+$")) then {chat_template_kwargs: {reasoning_effort: ($eff | tonumber)}}
-         else {chat_template_kwargs: {reasoning_effort: $eff}} end)
-      end)' \
-  > "$WORK/request.json"
-log "requesting review (stream: true, reasoning_effort: ${REASONING_EFFORT:-server-default}, max_tokens: ${MAX_TOKENS:-none})"
 
-# Pipe curl's SSE stream through an unbuffered Perl monitor (uses only perl-base
-# IO::Select) so Jenkins Console Output shows live progress while waiting/streaming,
-# while still saving every raw byte verbatim to $WORK/response.raw.
-echo 0 > "$WORK/curl_rc"
-{
-  curl -sS -N --http1.1 -D "$WORK/headers" --max-time "$MODEL_TIMEOUT" \
-    "${AUTH[@]}" -H "Content-Type: application/json" -H "Accept: text/event-stream" \
-    --data-binary @"$WORK/request.json" "$BASE_URL/v1/chat/completions" \
-    || echo $? > "$WORK/curl_rc"
-} | perl -e '
-  use strict;
-  use warnings;
-  use IO::Select;
+# Run one streaming chat-completions call; sets MODEL_OUTCOME to:
+#   ok           - $WORK/answer has non-empty review text
+#   loop         - Perl monitor cut off a verbatim repetition loop in reasoning
+#   length_empty - model hit max_tokens / --max-model-len while still thinking
+#   empty        - model finished with no review text
+# Exits 1 immediately on HTTP / network / mid-stream protocol errors.
+MODEL_OUTCOME=""
+finish=""
+usage=""
+run_model_request() {
+  local eff=$1 max_tok=$2
+  rm -f "$WORK/request.json" "$WORK/response.raw" "$WORK/response.json" \
+        "$WORK/headers" "$WORK/curl_rc" "$WORK/loop_detected" "$WORK/answer.raw" "$WORK/answer"
 
-  my ($raw_file, $hdr_file, $prefix, $tick_wait, $tick_stream) = @ARGV;
-  $tick_wait   ||= 10;
-  $tick_stream ||= 5;
+  # --rawfile, not --arg: the context can exceed the shell's argument size limit.
+  # stream: true keeps Cloudflare (~100s timeout) and nginx proxies alive during thinking.
+  # temperature: 1.0, top_p: 0.95 match DeepSeek V4.1's official recipe (low temp makes
+  # reasoning models prone to degenerate phrase-repetition loops).
+  jq -n --arg model "$MODEL" --arg max "$max_tok" \
+        --arg eff "$eff" --argjson openrouter "$IS_OPENROUTER" \
+        --rawfile sys "$PROMPT_FILE" --arg extra "$EXTRA" --rawfile ctx "$CTX" \
+    '{model: $model, temperature: 1.0, top_p: 0.95, stream: true,
+      stream_options: {include_usage: true},
+      messages: [{role: "system", content: ($sys + (if $extra == "" then "" else "\n" + $extra end))},
+                 {role: "user", content: $ctx}]}
+     + (if $max == "" then {} else {max_tokens: ($max | tonumber)} end)
+     + (if $eff == "" then {}
+        elif $openrouter == 1 then
+          (if ($eff == "off" or $eff == "none") then {reasoning: {effort: "none"}}
+           elif ($eff == "xhigh" or $eff == "max") then {reasoning: {effort: "high"}}
+           elif ($eff | test("^[0-9]+$")) then {reasoning: {effort: "low"}}
+           else {reasoning: {effort: $eff}} end)
+        else
+          (if ($eff == "off" or $eff == "none") then {chat_template_kwargs: {thinking: false, reasoning_effort: "none"}}
+           elif ($eff | test("^[0-9]+$")) then {chat_template_kwargs: {reasoning_effort: ($eff | tonumber)}}
+           else {chat_template_kwargs: {reasoning_effort: $eff}} end)
+        end)' \
+    > "$WORK/request.json"
+  log "requesting review (stream: true, reasoning_effort: ${eff:-server-default}, max_tokens: ${max_tok:-none})"
 
-  open my $raw, ">", $raw_file or die "open $raw_file: $!";
-  binmode $raw;
-  select((select($raw), $| = 1)[0]);
-  binmode STDIN;
-  select STDERR; $| = 1;
+  # Pipe curl's SSE stream through an unbuffered Perl monitor (uses only perl-base
+  # IO::Select) so Jenkins Console Output shows live progress AND cuts off runaway
+  # repetition loops early instead of burning minutes of GPU time.
+  echo 0 > "$WORK/curl_rc"
+  {
+    curl -sS -N --http1.1 -D "$WORK/headers" --max-time "$MODEL_TIMEOUT" \
+      "${AUTH[@]}" -H "Content-Type: application/json" -H "Accept: text/event-stream" \
+      --data-binary @"$WORK/request.json" "$BASE_URL/v1/chat/completions" \
+      || echo $? > "$WORK/curl_rc"
+  } | perl -e '
+    use strict;
+    use warnings;
+    use IO::Select;
 
-  my $sel = IO::Select->new(\*STDIN);
-  my $t0 = time();
-  my $last_log = $t0;
-  my ($total_bytes, $chunks, $r_chars, $c_chars) = (0, 0, 0, 0);
-  my ($got_first_chunk, $got_first_content, $got_done) = (0, 0, 0);
-  my ($preview, $line_buf) = ("", "");
+    my ($raw_file, $hdr_file, $loop_file, $prefix, $tick_wait, $tick_stream) = @ARGV;
+    $tick_wait   ||= 10;
+    $tick_stream ||= 5;
 
-  sub unesc {
-    my ($s) = @_;
-    $s =~ s/\\n/ /g; $s =~ s/\\r//g; $s =~ s/\\t/ /g;
-    $s =~ s/\\"/"/g; $s =~ s/\\\\/\\/g;
-    return $s;
-  }
-  sub http_status_so_far {
-    return "" unless -s $hdr_file;
-    open my $fh, "<", $hdr_file or return "";
-    my $st = "";
-    while (<$fh>) { $st = $1 if /^HTTP\/\S+\s+(\d+)/; }
-    return $st ? "HTTP $st" : "";
-  }
+    open my $raw, ">", $raw_file or die "open $raw_file: $!";
+    binmode $raw;
+    select((select($raw), $| = 1)[0]);
+    binmode STDIN;
+    select STDERR; $| = 1;
 
-  while (1) {
-    my @ready = $sel->can_read(1);
-    my $now = time();
-    if (@ready) {
-      my $n = sysread(STDIN, my $buf, 16384);
-      last if !defined($n) || $n == 0;
-      print $raw $buf;
-      $total_bytes += $n;
-      $line_buf .= $buf;
-      while ($line_buf =~ s/^(.*?)\n//) {
-        my $line = $1;
-        $line =~ s/\r$//;
-        if ($line =~ /^data:\s*\[DONE\]\s*$/) {
-          $got_done = 1;
-        } elsif ($line =~ /^data:\s*(\{.*\})\s*$/) {
-          my $json = $1;
-          $chunks++;
-          if (!$got_first_chunk) {
-            $got_first_chunk = 1;
-            my $hs = http_status_so_far();
-            printf STDERR "%s +%ds: first stream chunk arrived%s\n",
-              $prefix, ($now - $t0), ($hs ? " ($hs)" : "");
-            $last_log = $now;
-          }
-          if ($json =~ /"delta"\s*:\s*\{(.*)$/) {
-            my $d = $1;
-            if ($d =~ /"reasoning(?:_content)?"\s*:\s*"((?:[^"\\]|\\.)*)"/) {
-              my $txt = unesc($1);
-              if (length($txt) > 0) {
-                $r_chars += length($txt);
-                $preview = substr($preview . $txt, -120);
-              }
+    my $sel = IO::Select->new(\*STDIN);
+    my $t0 = time();
+    my $last_log = $t0;
+    my ($total_bytes, $chunks, $r_chars, $c_chars) = (0, 0, 0, 0);
+    my ($got_first_chunk, $got_first_content, $got_done, $looped) = (0, 0, 0, 0);
+    my ($preview, $r_window, $line_buf) = ("", "", "");
+
+    sub unesc {
+      my ($s) = @_;
+      $s =~ s/\\n/ /g; $s =~ s/\\r//g; $s =~ s/\\t/ /g;
+      $s =~ s/\\"/"/g; $s =~ s/\\\\/\\/g;
+      return $s;
+    }
+    sub http_status_so_far {
+      return "" unless -s $hdr_file;
+      open my $fh, "<", $hdr_file or return "";
+      my $st = "";
+      while (<$fh>) { $st = $1 if /^HTTP\/\S+\s+(\d+)/; }
+      return $st ? "HTTP $st" : "";
+    }
+
+    READ_LOOP: while (1) {
+      my @ready = $sel->can_read(1);
+      my $now = time();
+      if (@ready) {
+        my $n = sysread(STDIN, my $buf, 16384);
+        last if !defined($n) || $n == 0;
+        print $raw $buf;
+        $total_bytes += $n;
+        $line_buf .= $buf;
+        while ($line_buf =~ s/^(.*?)\n//) {
+          my $line = $1;
+          $line =~ s/\r$//;
+          if ($line =~ /^data:\s*\[DONE\]\s*$/) {
+            $got_done = 1;
+          } elsif ($line =~ /^data:\s*(\{.*\})\s*$/) {
+            my $json = $1;
+            $chunks++;
+            if (!$got_first_chunk) {
+              $got_first_chunk = 1;
+              my $hs = http_status_so_far();
+              printf STDERR "%s +%ds: first stream chunk arrived%s\n",
+                $prefix, ($now - $t0), ($hs ? " ($hs)" : "");
+              $last_log = $now;
             }
-            if ($d =~ /"content"\s*:\s*"((?:[^"\\]|\\.)*)"/) {
-              my $txt = unesc($1);
-              if (length($txt) > 0) {
-                if (!$got_first_content) {
-                  $got_first_content = 1;
-                  printf STDERR "%s +%ds: reasoning done (~%d chars); model is now writing the review\n",
-                    $prefix, ($now - $t0), $r_chars;
-                  $last_log = $now;
+            if ($json =~ /"delta"\s*:\s*\{(.*)$/) {
+              my $d = $1;
+              if ($d =~ /"reasoning(?:_content)?"\s*:\s*"((?:[^"\\]|\\.)*)"/) {
+                my $txt = unesc($1);
+                if (length($txt) > 0) {
+                  $r_chars += length($txt);
+                  $preview = substr($preview . $txt, -120);
+                  $r_window = substr($r_window . $txt, -3000);
+                  if ($c_chars == 0 && length($r_window) >= 800 && ($chunks % 25 == 0)) {
+                    my $needle = substr($r_window, -120);
+                    my $reps = () = $r_window =~ /\Q$needle\E/g;
+                    if ($reps >= 4) {
+                      $looped = 1;
+                      if (open(my $lf, ">", $loop_file)) { print $lf "1\n"; close $lf; }
+                      (my $p = $needle) =~ s/\s+/ /g;
+                      printf STDERR "%s +%ds: detected verbatim repetition loop in reasoning (%dx \"%s\"); aborting thinking stream\n",
+                        $prefix, ($now - $t0), $reps, substr($p, 0, 80);
+                      last READ_LOOP;
+                    }
+                  }
                 }
-                $c_chars += length($txt);
-                $preview = substr($preview . $txt, -120);
+              }
+              if ($d =~ /"content"\s*:\s*"((?:[^"\\]|\\.)*)"/) {
+                my $txt = unesc($1);
+                if (length($txt) > 0) {
+                  if (!$got_first_content) {
+                    $got_first_content = 1;
+                    printf STDERR "%s +%ds: reasoning done (~%d chars); model is now writing the review\n",
+                      $prefix, ($now - $t0), $r_chars;
+                    $last_log = $now;
+                  }
+                  $c_chars += length($txt);
+                  $preview = substr($preview . $txt, -120);
+                }
               }
             }
           }
         }
-      }
-      if ($got_first_chunk && ($now - $last_log) >= $tick_stream) {
-        (my $p = $preview) =~ s/\s+/ /g;
-        printf STDERR "%s +%ds: streaming — %d chunks, reasoning ~%d chars, answer ~%d chars | ...%s\n",
-          $prefix, ($now - $t0), $chunks, $r_chars, $c_chars, $p;
-        $last_log = $now;
-      }
-    } else {
-      my $interval = $got_first_chunk ? $tick_stream : $tick_wait;
-      if (($now - $last_log) >= $interval) {
-        my $hs = http_status_so_far();
-        printf STDERR "%s +%ds: waiting for bytes from pod (%d bytes received%s)...\n",
-          $prefix, ($now - $t0), $total_bytes, ($hs ? ", $hs" : " — prefill/queue");
-        $last_log = $now;
+        if ($got_first_chunk && ($now - $last_log) >= $tick_stream) {
+          (my $p = $preview) =~ s/\s+/ /g;
+          printf STDERR "%s +%ds: streaming — %d chunks, reasoning ~%d chars, answer ~%d chars | ...%s\n",
+            $prefix, ($now - $t0), $chunks, $r_chars, $c_chars, $p;
+          $last_log = $now;
+        }
+      } else {
+        my $interval = $got_first_chunk ? $tick_stream : $tick_wait;
+        if (($now - $last_log) >= $interval) {
+          my $hs = http_status_so_far();
+          printf STDERR "%s +%ds: waiting for bytes from pod (%d bytes received%s)...\n",
+            $prefix, ($now - $t0), $total_bytes, ($hs ? ", $hs" : " — prefill/queue");
+          $last_log = $now;
+        }
       }
     }
-  }
-  close $raw;
-  if ($got_first_chunk) {
-    printf STDERR "%s +%ds: stream closed (%s, %d chunks, reasoning ~%d chars, answer ~%d chars, %d raw bytes)\n",
-      $prefix, (time() - $t0), ($got_done ? "[DONE]" : "incomplete"), $chunks, $r_chars, $c_chars, $total_bytes;
-  }
-' "$WORK/response.raw" "$WORK/headers" "[ai-review $REPO#$PR]" "${STREAM_WAIT_LOG_SECS:-10}" "${STREAM_PROGRESS_SECS:-5}"
-
-curl_rc=$(cat "$WORK/curl_rc")
-status=$(perl -ne '$c = $1 if /^HTTP\/\S+\s+(\d+)/; END { print $c || "000" }' "$WORK/headers" 2>/dev/null || echo "000")
-if [[ $status != 200 ]]; then
-  # status 000 = no HTTP response at all (connection refused, DNS, timeout)
-  log "model request to $BASE_URL failed with HTTP ${status:-000} (curl exit $curl_rc):"
-  [[ ${status:-000} != 000 ]] || log "  (no response: server unreachable, or no reply within MODEL_TIMEOUT=${MODEL_TIMEOUT}s)"
-  [[ ${status:-000} != 400 ]] || log "  (400 often means the request didn't fit --max-model-len: lower MAX_CONTEXT_CHARS or MAX_TOKENS)"
-  [[ ${status:-000} != 524 ]] || log "  (524 = Cloudflare ~100s timeout waiting for the first byte; pod may be queued/overloaded or cold)"
-  if [[ -f $WORK/response.raw ]]; then head -c 2000 "$WORK/response.raw" >&2; echo >&2; fi
-  exit 1
-fi
-
-# Reassemble SSE stream (`data: {...}` lines ending in `data: [DONE]`) into a single
-# response.json matching the standard non-streaming shape, so all checks below stay simple.
-if grep -q '^data:' "$WORK/response.raw"; then
-  perl -ne 'print $1, "\n" if /^data:\s*(\{.*\})\r?$/' "$WORK/response.raw" |
-  jq -n '
-    reduce inputs as $c (
-      {parts: [], reasoning_len: 0, reasoning_tail: "", finish_reason: null, usage: null, error: null};
-      if $c.error != null then .error = $c.error
-      else
-        ($c.choices[0]?.delta?.content // "") as $dc |
-        ($c.choices[0]?.delta?.reasoning // $c.choices[0]?.delta?.reasoning_content // "") as $dr |
-        (if ($dc | length) > 0 then .parts += [$dc] else . end) |
-        .reasoning_len += ($dr | length) |
-        (if ($dr | length) > 0 then .reasoning_tail = ((.reasoning_tail + $dr) | .[-3000:]) else . end) |
-        (if ($c.choices[0]?.finish_reason // null) != null then .finish_reason = $c.choices[0].finish_reason else . end) |
-        (if $c.usage != null then .usage = $c.usage else . end)
-      end
-    ) |
-    {
-      error: .error,
-      choices: [{
-        message: {
-          content: (.parts | join("")),
-          reasoning: .reasoning_tail
-        },
-        finish_reason: .finish_reason
-      }],
-      usage: .usage,
-      reasoning_chars: .reasoning_len
+    close $raw;
+    if ($got_first_chunk) {
+      my $state = $looped ? "aborted-loop" : ($got_done ? "[DONE]" : "incomplete");
+      printf STDERR "%s +%ds: stream closed (%s, %d chunks, reasoning ~%d chars, answer ~%d chars, %d raw bytes)\n",
+        $prefix, (time() - $t0), $state, $chunks, $r_chars, $c_chars, $total_bytes;
     }
-  ' > "$WORK/response.json" \
-    || { log "failed to parse streamed SSE chunks; tail of raw stream:"; tail -c 2000 "$WORK/response.raw" >&2; echo >&2; exit 1; }
+  ' "$WORK/response.raw" "$WORK/headers" "$WORK/loop_detected" "[ai-review $REPO#$PR]" "${STREAM_WAIT_LOG_SECS:-10}" "${STREAM_PROGRESS_SECS:-5}"
 
-  if jq -e '.error != null' "$WORK/response.json" >/dev/null; then
-    log "model stream returned an error:"
-    jq -c '.error' "$WORK/response.json" >&2
+  if [[ -f $WORK/loop_detected ]]; then
+    MODEL_OUTCOME=loop
+    return 0
+  fi
+
+  local curl_rc status
+  curl_rc=$(cat "$WORK/curl_rc")
+  status=$(perl -ne '$c = $1 if /^HTTP\/\S+\s+(\d+)/; END { print $c || "000" }' "$WORK/headers" 2>/dev/null || echo "000")
+  if [[ $status != 200 ]]; then
+    log "model request to $BASE_URL failed with HTTP ${status:-000} (curl exit $curl_rc):"
+    [[ ${status:-000} != 000 ]] || log "  (no response: server unreachable, or no reply within MODEL_TIMEOUT=${MODEL_TIMEOUT}s)"
+    [[ ${status:-000} != 400 ]] || log "  (400 often means the request didn't fit --max-model-len: lower MAX_CONTEXT_CHARS or MAX_TOKENS)"
+    [[ ${status:-000} != 524 ]] || log "  (524 = Cloudflare ~100s timeout waiting for the first byte; pod may be queued/overloaded or cold)"
+    if [[ -f $WORK/response.raw ]]; then head -c 2000 "$WORK/response.raw" >&2; echo >&2; fi
     exit 1
   fi
-  if (( curl_rc != 0 )) || ! grep -Eq '^data:[[:space:]]*\[DONE\][[:space:]]*$' "$WORK/response.raw"; then
-    log "ERROR: model stream was cut off before [DONE] (curl exit $curl_rc, MODEL_TIMEOUT=${MODEL_TIMEOUT}s). Nothing was posted."
-    tail -c 2000 "$WORK/response.raw" >&2; echo >&2
-    exit 1
+
+  # Reassemble SSE stream (`data: {...}` lines ending in `data: [DONE]`) into a single
+  # response.json matching the standard non-streaming shape, so all checks below stay simple.
+  if grep -q '^data:' "$WORK/response.raw"; then
+    perl -ne 'print $1, "\n" if /^data:\s*(\{.*\})\r?$/' "$WORK/response.raw" |
+    jq -n '
+      reduce inputs as $c (
+        {parts: [], reasoning_len: 0, reasoning_tail: "", finish_reason: null, usage: null, error: null};
+        if $c.error != null then .error = $c.error
+        else
+          ($c.choices[0]?.delta?.content // "") as $dc |
+          ($c.choices[0]?.delta?.reasoning // $c.choices[0]?.delta?.reasoning_content // "") as $dr |
+          (if ($dc | length) > 0 then .parts += [$dc] else . end) |
+          .reasoning_len += ($dr | length) |
+          (if ($dr | length) > 0 then .reasoning_tail = ((.reasoning_tail + $dr) | .[-3000:]) else . end) |
+          (if ($c.choices[0]?.finish_reason // null) != null then .finish_reason = $c.choices[0].finish_reason else . end) |
+          (if $c.usage != null then .usage = $c.usage else . end)
+        end
+      ) |
+      {
+        error: .error,
+        choices: [{
+          message: {
+            content: (.parts | join("")),
+            reasoning: .reasoning_tail
+          },
+          finish_reason: .finish_reason
+        }],
+        usage: .usage,
+        reasoning_chars: .reasoning_len
+      }
+    ' > "$WORK/response.json" \
+      || { log "failed to parse streamed SSE chunks; tail of raw stream:"; tail -c 2000 "$WORK/response.raw" >&2; echo >&2; exit 1; }
+
+    if jq -e '.error != null' "$WORK/response.json" >/dev/null; then
+      log "model stream returned an error:"
+      jq -c '.error' "$WORK/response.json" >&2
+      exit 1
+    fi
+    if (( curl_rc != 0 )) || ! grep -Eq '^data:[[:space:]]*\[DONE\][[:space:]]*$' "$WORK/response.raw"; then
+      log "ERROR: model stream was cut off before [DONE] (curl exit $curl_rc, MODEL_TIMEOUT=${MODEL_TIMEOUT}s). Nothing was posted."
+      tail -c 2000 "$WORK/response.raw" >&2; echo >&2
+      exit 1
+    fi
+  else
+    if (( curl_rc != 0 )); then
+      log "ERROR: model response was interrupted (curl exit $curl_rc). Nothing was posted."
+      exit 1
+    fi
+    cp "$WORK/response.raw" "$WORK/response.json"
   fi
-else
-  if (( curl_rc != 0 )); then
-    log "ERROR: model response was interrupted (curl exit $curl_rc). Nothing was posted."
-    exit 1
+
+  jq -r '.choices[0].message.content // ""' "$WORK/response.json" > "$WORK/answer.raw" \
+    || { log "model response is not the expected JSON:"; head -c 2000 "$WORK/response.json" >&2; echo >&2; exit 1; }
+  perl -0pe 's/<think>.*?<\/think>\s*//sg; s/<think>.*//s' "$WORK/answer.raw" > "$WORK/answer"
+
+  finish=$(jq -r '.choices[0].finish_reason // "unknown"' "$WORK/response.json")
+  usage=$(jq -r '"prompt \(.usage.prompt_tokens // "?"), completion \(.usage.completion_tokens // "?")"
+    + (if .usage.completion_tokens_details.reasoning_tokens then
+         " (reasoning \(.usage.completion_tokens_details.reasoning_tokens))" else "" end)
+    + ", reasoning returned: "
+    + (if ((.choices[0].message.reasoning_content // .choices[0].message.reasoning // "") | length) > 0
+       then "yes" else "no" end)' "$WORK/response.json")
+  log "finish_reason: $finish; tokens: $usage"
+
+  if grep -q '[^[:space:]]' "$WORK/answer"; then
+    MODEL_OUTCOME=ok
+  elif [[ $finish == length ]]; then
+    MODEL_OUTCOME=length_empty
+  else
+    MODEL_OUTCOME=empty
   fi
-  cp "$WORK/response.raw" "$WORK/response.json"
+}
+
+run_model_request "$REASONING_EFFORT" "$MAX_TOKENS"
+if [[ $MODEL_OUTCOME != ok && $REASONING_EFFORT != off && $REASONING_EFFORT != none ]]; then
+  log "thinking mode ended without an answer ($MODEL_OUTCOME); retrying once with thinking disabled (REASONING_EFFORT=off)..."
+  run_model_request off 4096
 fi
-
-jq -r '.choices[0].message.content // ""' "$WORK/response.json" > "$WORK/answer.raw" \
-  || { log "model response is not the expected JSON:"; head -c 2000 "$WORK/response.json" >&2; echo >&2; exit 1; }
-# Drop inline <think>...</think> reasoning, including a <think> block that was cut off
-# before it closed. (vLLM usually returns reasoning separately, in reasoning_content.)
-perl -0pe 's/<think>.*?<\/think>\s*//sg; s/<think>.*//s' "$WORK/answer.raw" > "$WORK/answer"
-
-finish=$(jq -r '.choices[0].finish_reason // "unknown"' "$WORK/response.json")
-usage=$(jq -r '"prompt \(.usage.prompt_tokens // "?"), completion \(.usage.completion_tokens // "?")"
-  + (if .usage.completion_tokens_details.reasoning_tokens then
-       " (reasoning \(.usage.completion_tokens_details.reasoning_tokens))" else "" end)
-  + ", reasoning returned: "
-  + (if ((.choices[0].message.reasoning_content // .choices[0].message.reasoning // "") | length) > 0
-     then "yes" else "no" end)' "$WORK/response.json")
-log "finish_reason: $finish; tokens: $usage"
 
 # An empty review is never a valid result: fail the build, post nothing.
-if ! grep -q '[^[:space:]]' "$WORK/answer"; then
+if [[ $MODEL_OUTCOME != ok ]]; then
   log "ERROR: the model returned no review text. Nothing was posted."
   log "  finish_reason: $finish; tokens: $usage"
   case $finish in
@@ -525,13 +574,14 @@ if ! grep -q '[^[:space:]]' "$WORK/answer"; then
     stop)   log "  Likely cause: the model chose to say nothing. Check the prompt, and that the server's reasoning parser isn't swallowing the answer." ;;
     *)      log "  Likely cause: unexpected server response; see below." ;;
   esac
-  log "  Start of the raw response:"; head -c 2000 "$WORK/response.json" >&2; echo >&2
-  # The END of the reasoning shows whether it was still making progress or going in circles.
-  if jq -e '(.choices[0].message.reasoning_content // .choices[0].message.reasoning // "") | length > 0' \
-       "$WORK/response.json" >/dev/null 2>&1; then
-    log "  End of the model's reasoning (repeating paragraphs here = a loop):"
-    jq -r '(.choices[0].message.reasoning_content // .choices[0].message.reasoning) | .[-3000:]' \
-      "$WORK/response.json" >&2; echo >&2
+  if [[ -f $WORK/response.json ]]; then
+    log "  Start of the raw response:"; head -c 2000 "$WORK/response.json" >&2; echo >&2
+    if jq -e '(.choices[0].message.reasoning_content // .choices[0].message.reasoning // "") | length > 0' \
+         "$WORK/response.json" >/dev/null 2>&1; then
+      log "  End of the model's reasoning (repeating paragraphs here = a loop):"
+      jq -r '(.choices[0].message.reasoning_content // .choices[0].message.reasoning) | .[-3000:]' \
+        "$WORK/response.json" >&2; echo >&2
+    fi
   fi
   exit 1
 fi
