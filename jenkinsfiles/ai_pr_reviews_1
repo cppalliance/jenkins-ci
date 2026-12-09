@@ -1,0 +1,86 @@
+// AI pull request reviews.
+//
+// ONE job for a whole GitHub organization (not one job per repo).
+// A GitHub organization webhook calls the Generic Webhook Trigger plugin, which starts
+// a build with REPO and PR set. The trigger, its filter, and the parameters
+// (ORG, REPO, PR, MODEL) are defined in the job's config.xml:
+//     job-setup/job-templates/ai_pr_reviews_1/config.xml
+//
+// Do NOT add triggers {}, parameters {}, or job-property options (such as buildDiscarder)
+// to this file. On the first run they would replace the job's configuration from config.xml.
+//
+// Docs: docs/ai-pr-reviews/
+
+pipeline {
+    agent {
+        node {
+            label 'jenkinspool1'
+        }
+    }
+
+    options {
+        timeout(time: 30, unit: 'MINUTES')
+    }
+
+    environment {
+        // --- Opt-in. A repository in ORG gets reviews if ANY of these match. ---
+        // 1. A GitHub topic on the repository (repo main page -> About -> Topics).
+        AI_REVIEW_TOPIC = 'ai-review'
+        // 2. This file exists on the repository's default branch.
+        AI_REVIEW_FILE = '.github/ai-review'
+        // 3. The repository name (without the org) matches this regex.
+        AI_REVIEW_REPOS = '^(foobar|kites)$'
+
+        // --- Size limits (see scripts/ai_pr_review.sh) ---
+        MAX_CONTEXT_CHARS = '150000'   // diff + full files sent to the model; keep under the pod's --max-model-len
+        MAX_FILE_CHARS = '40000'       // larger files are sent as diff only
+        MAX_TOKENS = '2000'            // cap on the length of the review
+    }
+
+    stages {
+        stage('Checkout jenkins-ci') {
+            steps {
+                script {
+                    currentBuild.displayName = "#${env.BUILD_NUMBER} ${params.REPO}#${params.PR}"
+                }
+                deleteDir()
+                // 'scm' is this jenkins-ci repository (where this Jenkinsfile came from),
+                // not the repository being reviewed. The reviewed code is read through the GitHub API.
+                checkout scm
+            }
+        }
+
+        stage('Review') {
+            steps {
+                withCredentials([
+                    usernamePassword(credentialsId: 'github-cppalliance-bot', usernameVariable: 'GH_USER', passwordVariable: 'GH_TOKEN'),
+                    string(credentialsId: 'ai-pr-reviews-pod-url', variable: 'POD_URL'),
+                    string(credentialsId: 'ai-pr-reviews-pod-key', variable: 'API_KEY')
+                ]) {
+                    script {
+                        // Exit code 78 means "skipped on purpose" (not opted in, draft, closed, other org...).
+                        def rc = sh(returnStatus: true, script: '''#!/bin/bash
+                            set -e
+                            rm -f skip_reason.txt
+                            ./scripts/ai_pr_review.sh
+                        ''')
+                        if (rc == 78) {
+                            currentBuild.result = 'NOT_BUILT'
+                            currentBuild.description = 'skipped: ' + readFile('skip_reason.txt').trim()
+                        } else if (rc != 0) {
+                            error("ai_pr_review.sh failed with exit code ${rc}")
+                        } else {
+                            currentBuild.description = 'review posted'
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    post {
+        failure {
+            mail bcc: '', body: "Repo: ${params.REPO} <br>PR: ${params.PR} <br>Project: ${env.JOB_NAME} <br>Build Number: ${env.BUILD_NUMBER} <br>URL of the build: ${env.BUILD_URL}", cc: '', charset: 'UTF-8', from: '', mimeType: 'text/html', replyTo: '', subject: "ERROR AI review: ${params.REPO}#${params.PR}", to: 'jenkins@cppalliance.org'
+        }
+    }
+}

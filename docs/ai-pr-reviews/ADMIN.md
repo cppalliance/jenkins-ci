@@ -1,0 +1,80 @@
+## AI pull request reviews: admin runbook
+
+How it works: [ARCHITECTURE.md](ARCHITECTURE.md). For users: [USERS.md](USERS.md).
+
+### One-time setup
+
+1. **Plugin.** Install **Generic Webhook Trigger** (Manage Jenkins → Plugins).
+
+2. **Credentials** (Manage Jenkins → Credentials, kind *Secret text*):
+
+   | ID | Value |
+   |---|---|
+   | `ai-pr-reviews-webhook-token` | A random string, e.g. `openssl rand -hex 20`. Also goes in the webhook URL. |
+   | `ai-pr-reviews-pod-url` | Base URL of the model server, e.g. `https://<pod>.proxy.runpod.net` (with or without `/v1`). |
+   | `ai-pr-reviews-pod-key` | The bearer token nginx expects. |
+
+   The job also uses the existing `github-cppalliance-bot` (username + token) to read PRs and post comments.
+
+3. **Job.** The Jenkinsfile and scripts are read from `cppalliance/jenkins-ci` `master`, so merge them first. Then, on the Jenkins server:
+   ```bash
+   cd job-setup
+   ./create-ai-job.sh                      # ORG defaults to openshift2
+   ```
+   To test from a fork before merging: `JENKINS_CI_REPO=sdarwin/jenkins-ci JENKINS_CI_BRANCH=testing ./create-ai-job.sh`, and later change the repository and branch under the job's Configure → Pipeline.
+
+4. **Webhook.** In the GitHub organization: Settings → Webhooks → Add webhook.
+   - Payload URL: `https://jenkins2.cppalliance.org:8443/generic-webhook-trigger/invoke?token=<the token from step 2>`
+   - Content type: **application/json** (the default, form-urlencoded, will not work)
+   - Secret: leave empty (the token in the URL is what authenticates)
+   - Events: **Let me select individual events** → only **Pull requests**
+
+5. **Test.** In the test org, add the `ai-review` topic to a repository and open a PR. A build named `#N org/repo#PR` should appear within seconds, and a comment shortly after.
+
+### Going live
+
+1. Job → Configure → change the `ORG` parameter's default from `openshift2` to `cppalliance`. Save.
+2. Add the same webhook (step 4) to the `cppalliance` organization.
+3. Remove the webhook from the test org, or leave it; its events are now skipped by the `ORG` check.
+
+### Day-to-day
+
+- **Opt a repo in by name:** edit `AI_REVIEW_REPOS` in `jenkinsfiles/ai_pr_reviews_1`, merge. Takes effect on the next build.
+- **Change the prompt:** edit `scripts/ai_pr_review_prompt.md`, merge.
+- **Re-run a review:** job → Build with Parameters → set `REPO` (e.g. `cppalliance/capy`) and `PR`. The opt-in check still applies.
+- **Change the model:** set the `MODEL` parameter default, or leave it empty to use whatever the pod serves. To use OpenRouter instead of the pod, set the pod-url credential to `https://openrouter.ai/api`, the pod-key to an OpenRouter key, and `MODEL` to an OpenRouter model id.
+
+### Debugging
+
+**No build appeared.**
+- GitHub → org Settings → Webhooks → the webhook → **Recent Deliveries**. Each delivery shows the response from Jenkins:
+  - `"triggered": true` → a build was queued.
+  - `"triggered": false` with a regexp message → the filter dropped it. Expected for anything that is not opened / reopened / ready_for_review on a non-draft PR.
+  - 404 or "did not match any job" → wrong token in the URL, or the credential ID differs from `ai-pr-reviews-webhook-token`.
+  - Connection error → GitHub can't reach `jenkins2.cppalliance.org:8443`.
+  - Empty variables → content type is not `application/json`.
+- **Redeliver** on any delivery replays it. That's the quickest test loop.
+
+**Build ended `NOT_BUILT`.** On purpose; the build description says why (not opted in, other org, draft, closed). The console log shows which opt-in checks ran.
+
+**Build failed.** An email goes to jenkins@cppalliance.org. In the console log:
+- `model request failed with HTTP 401` → pod key wrong. `502/504` or a timeout → pod down or still starting.
+- `HTTP 400` mentioning context length or `max_model_len` → lower `MAX_CONTEXT_CHARS` in the Jenkinsfile. About 3.5 characters per token for code; leave room for `MAX_TOKENS`.
+- `gh: ... HTTP 403` / rate limit → the bot token lacks access or is rate limited.
+- `model returned an empty answer` → often a reasoning model that spent `MAX_TOKENS` thinking. Raise `MAX_TOKENS`, or turn thinking off on the vLLM side.
+
+**Run it by hand** (outside Jenkins, prints instead of posting):
+```bash
+REPO=openshift2/somerepo PR=12 POD_URL=https://... API_KEY=... GH_TOKEN=$(gh auth token) \
+  SKIP_OPT_IN=1 DRY_RUN=1 ./scripts/ai_pr_review.sh
+```
+
+### Fiddly bits
+
+- **Don't add `triggers {}`, `parameters {}`, or `options { buildDiscarder(...) }` to the Jenkinsfile.** Declarative pipelines write those into the job configuration on each run, replacing the webhook trigger and parameters from `config.xml`. Wrapper options like `timeout` are fine.
+- **The trigger lives in config.xml**, so it works from the first webhook. If the job is ever recreated from the GUI, re-check the Generic Webhook Trigger section against the template.
+- **The bot always posts a new comment.** It never edits: the same bot account posts doc-preview comments, and editing "the last comment" could overwrite one of those.
+- **New commits don't trigger a review** (`synchronize` is not in the filter) to keep noise down. To add it, edit `regexpFilterExpression` in the job's configuration, and the template.
+- **Skipped builds are cheap but visible.** Every non-draft PR opened anywhere in the org creates a short `NOT_BUILT` build. The job keeps the last 1000 builds / 90 days. If that's too cluttered, the topic check could move into the trigger filter (the payload includes `repository.topics`), so non-opted-in repos create no build at all.
+- **`gh` on the agent.** If the `jenkinspool1` agent has no `gh`, the script downloads the latest release into `~/.local/bin` on first use.
+- **Prompt injection.** PR text and code are untrusted. The prompt tells the model to treat them as data, and the job's only power is posting one comment, so the worst case is an odd comment.
