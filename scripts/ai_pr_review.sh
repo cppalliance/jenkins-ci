@@ -31,9 +31,11 @@
 #   MAX_CONTEXT_CHARS  total size of diff + files sent, in characters (default 150000, ~40-50k tokens)
 #   MAX_FILE_CHARS     don't send the full contents of a file bigger than this (default 40000)
 #   MAX_TOKENS         runaway guard: cap on everything the model generates, thinking
-#                      AND answer (default 64000). 'none' (or empty) sends no cap at all.
+#                      AND answer (default 32000). 'none' (or empty) sends no cap at all.
 #                      The review's length is set by the prompt, not by this.
-#   MODEL_TIMEOUT      seconds to wait for the model's reply (default 2700)
+#   REASONING_EFFORT   'off' (disable thinking), 'low', 'high', 'xhigh', 'max', 1-100,
+#                      or empty to keep the server's default
+#   MODEL_TIMEOUT      seconds to wait for the model's reply (default 1800)
 #   BUILD_ACTION       default = normal; full = ignore earlier reviews, review the whole PR, always post
 #   DRY_RUN            1 = print the review instead of posting it
 #
@@ -60,12 +62,17 @@ AI_REVIEW_FILE=${AI_REVIEW_FILE:-.github/ai-review}
 AI_REVIEW_REPOS=${AI_REVIEW_REPOS:-}
 MAX_CONTEXT_CHARS=${MAX_CONTEXT_CHARS:-150000}
 MAX_FILE_CHARS=${MAX_FILE_CHARS:-40000}
-MODEL_TIMEOUT=${MODEL_TIMEOUT:-2700}
+MODEL_TIMEOUT=${MODEL_TIMEOUT:-1800}
+REASONING_EFFORT=${REASONING_EFFORT:-}
 BUILD_ACTION=${BUILD_ACTION:-default}
 [[ $BUILD_ACTION == default || $BUILD_ACTION == full ]] || { echo "BUILD_ACTION must be default or full" >&2; exit 1; }
-MAX_TOKENS=${MAX_TOKENS-64000}   # unset -> 64000; 'none' or empty -> no cap
+MAX_TOKENS=${MAX_TOKENS-32000}   # unset -> 32000; 'none' or empty -> no cap
 [[ $MAX_TOKENS == none ]] && MAX_TOKENS=""
 [[ -z $MAX_TOKENS || $MAX_TOKENS =~ ^[0-9]+$ ]] || { echo "MAX_TOKENS must be a number, or none" >&2; exit 1; }
+if [[ -n $REASONING_EFFORT && ! $REASONING_EFFORT =~ ^(off|none|low|high|xhigh|max|([1-9]|[1-9][0-9]|100))$ ]]; then
+  echo "REASONING_EFFORT must be off, low, high, xhigh, max, 1-100, or empty (note: DeepSeek V4.1 vLLM rejects 'medium' and 'minimal')" >&2
+  exit 1
+fi
 BASE_URL=${POD_URL%/}
 BASE_URL=${BASE_URL%/v1}
 
@@ -284,20 +291,149 @@ fi
 # non-streaming requests with HTTP 524 if no bytes arrive within ~100 seconds (and the
 # pod's own nginx has proxy_read_timeout 600s). Streaming sends SSE chunks every few
 # milliseconds as the model thinks, keeping every proxy hop alive.
+IS_OPENROUTER=0
+[[ $BASE_URL == *openrouter.ai* ]] && IS_OPENROUTER=1
 jq -n --arg model "$MODEL" --arg max "$MAX_TOKENS" \
+      --arg eff "$REASONING_EFFORT" --argjson openrouter "$IS_OPENROUTER" \
       --rawfile sys "$PROMPT_FILE" --arg extra "$EXTRA" --rawfile ctx "$CTX" \
-  '{model: $model, temperature: 0.2, stream: true,
+  '{model: $model, temperature: 0.6, stream: true,
     stream_options: {include_usage: true},
     messages: [{role: "system", content: ($sys + (if $extra == "" then "" else "\n" + $extra end))},
                {role: "user", content: $ctx}]}
-   + (if $max == "" then {} else {max_tokens: ($max | tonumber)} end)' \
+   + (if $max == "" then {} else {max_tokens: ($max | tonumber)} end)
+   + (if $eff == "" then {}
+      elif $openrouter == 1 then
+        (if ($eff == "off" or $eff == "none") then {reasoning: {effort: "none"}}
+         elif ($eff == "xhigh" or $eff == "max") then {reasoning: {effort: "high"}}
+         elif ($eff | test("^[0-9]+$")) then {reasoning: {effort: "low"}}
+         else {reasoning: {effort: $eff}} end)
+      else
+        (if ($eff == "off" or $eff == "none") then {chat_template_kwargs: {thinking: false}}
+         elif ($eff | test("^[0-9]+$")) then {chat_template_kwargs: {reasoning_effort: ($eff | tonumber)}}
+         else {chat_template_kwargs: {reasoning_effort: $eff}} end)
+      end)' \
   > "$WORK/request.json"
-log "requesting review (stream: true, max_tokens: ${MAX_TOKENS:-none})"
+log "requesting review (stream: true, reasoning_effort: ${REASONING_EFFORT:-server-default}, max_tokens: ${MAX_TOKENS:-none})"
 
-curl_rc=0
-status=$(curl -sS -N -o "$WORK/response.raw" -w '%{http_code}' --max-time "$MODEL_TIMEOUT" \
-  "${AUTH[@]}" -H "Content-Type: application/json" \
-  --data-binary @"$WORK/request.json" "$BASE_URL/v1/chat/completions") || curl_rc=$?
+# Pipe curl's SSE stream through an unbuffered Perl monitor (uses only perl-base
+# IO::Select) so Jenkins Console Output shows live progress while waiting/streaming,
+# while still saving every raw byte verbatim to $WORK/response.raw.
+echo 0 > "$WORK/curl_rc"
+{
+  curl -sS -N --http1.1 -D "$WORK/headers" --max-time "$MODEL_TIMEOUT" \
+    "${AUTH[@]}" -H "Content-Type: application/json" -H "Accept: text/event-stream" \
+    --data-binary @"$WORK/request.json" "$BASE_URL/v1/chat/completions" \
+    || echo $? > "$WORK/curl_rc"
+} | perl -e '
+  use strict;
+  use warnings;
+  use IO::Select;
+
+  my ($raw_file, $hdr_file, $prefix, $tick_wait, $tick_stream) = @ARGV;
+  $tick_wait   ||= 10;
+  $tick_stream ||= 5;
+
+  open my $raw, ">", $raw_file or die "open $raw_file: $!";
+  binmode $raw;
+  select((select($raw), $| = 1)[0]);
+  binmode STDIN;
+  select STDERR; $| = 1;
+
+  my $sel = IO::Select->new(\*STDIN);
+  my $t0 = time();
+  my $last_log = $t0;
+  my ($total_bytes, $chunks, $r_chars, $c_chars) = (0, 0, 0, 0);
+  my ($got_first_chunk, $got_first_content, $got_done) = (0, 0, 0);
+  my ($preview, $line_buf) = ("", "");
+
+  sub unesc {
+    my ($s) = @_;
+    $s =~ s/\\n/ /g; $s =~ s/\\r//g; $s =~ s/\\t/ /g;
+    $s =~ s/\\"/"/g; $s =~ s/\\\\/\\/g;
+    return $s;
+  }
+  sub http_status_so_far {
+    return "" unless -s $hdr_file;
+    open my $fh, "<", $hdr_file or return "";
+    my $st = "";
+    while (<$fh>) { $st = $1 if /^HTTP\/\S+\s+(\d+)/; }
+    return $st ? "HTTP $st" : "";
+  }
+
+  while (1) {
+    my @ready = $sel->can_read(1);
+    my $now = time();
+    if (@ready) {
+      my $n = sysread(STDIN, my $buf, 16384);
+      last if !defined($n) || $n == 0;
+      print $raw $buf;
+      $total_bytes += $n;
+      $line_buf .= $buf;
+      while ($line_buf =~ s/^(.*?)\n//) {
+        my $line = $1;
+        $line =~ s/\r$//;
+        if ($line =~ /^data:\s*\[DONE\]\s*$/) {
+          $got_done = 1;
+        } elsif ($line =~ /^data:\s*(\{.*\})\s*$/) {
+          my $json = $1;
+          $chunks++;
+          if (!$got_first_chunk) {
+            $got_first_chunk = 1;
+            my $hs = http_status_so_far();
+            printf STDERR "%s +%ds: first stream chunk arrived%s\n",
+              $prefix, ($now - $t0), ($hs ? " ($hs)" : "");
+            $last_log = $now;
+          }
+          if ($json =~ /"delta"\s*:\s*\{(.*)$/) {
+            my $d = $1;
+            if ($d =~ /"reasoning(?:_content)?"\s*:\s*"((?:[^"\\]|\\.)*)"/) {
+              my $txt = unesc($1);
+              if (length($txt) > 0) {
+                $r_chars += length($txt);
+                $preview = substr($preview . $txt, -120);
+              }
+            }
+            if ($d =~ /"content"\s*:\s*"((?:[^"\\]|\\.)*)"/) {
+              my $txt = unesc($1);
+              if (length($txt) > 0) {
+                if (!$got_first_content) {
+                  $got_first_content = 1;
+                  printf STDERR "%s +%ds: reasoning done (~%d chars); model is now writing the review\n",
+                    $prefix, ($now - $t0), $r_chars;
+                  $last_log = $now;
+                }
+                $c_chars += length($txt);
+                $preview = substr($preview . $txt, -120);
+              }
+            }
+          }
+        }
+      }
+      if ($got_first_chunk && ($now - $last_log) >= $tick_stream) {
+        (my $p = $preview) =~ s/\s+/ /g;
+        printf STDERR "%s +%ds: streaming — %d chunks, reasoning ~%d chars, answer ~%d chars | ...%s\n",
+          $prefix, ($now - $t0), $chunks, $r_chars, $c_chars, $p;
+        $last_log = $now;
+      }
+    } else {
+      my $interval = $got_first_chunk ? $tick_stream : $tick_wait;
+      if (($now - $last_log) >= $interval) {
+        my $hs = http_status_so_far();
+        printf STDERR "%s +%ds: waiting for bytes from pod (%d bytes received%s)...\n",
+          $prefix, ($now - $t0), $total_bytes, ($hs ? ", $hs" : " — prefill/queue");
+        $last_log = $now;
+      }
+    }
+  }
+  close $raw;
+  if ($got_first_chunk) {
+    printf STDERR "%s +%ds: stream closed (%s, %d chunks, reasoning ~%d chars, answer ~%d chars, %d raw bytes)\n",
+      $prefix, (time() - $t0), ($got_done ? "[DONE]" : "incomplete"), $chunks, $r_chars, $c_chars, $total_bytes;
+  }
+' "$WORK/response.raw" "$WORK/headers" "[ai-review $REPO#$PR]" "${STREAM_WAIT_LOG_SECS:-10}" "${STREAM_PROGRESS_SECS:-5}"
+
+curl_rc=$(cat "$WORK/curl_rc")
+status=$(perl -ne '$c = $1 if /^HTTP\/\S+\s+(\d+)/; END { print $c || "000" }' "$WORK/headers" 2>/dev/null || echo "000")
 if [[ $status != 200 ]]; then
   # status 000 = no HTTP response at all (connection refused, DNS, timeout)
   log "model request to $BASE_URL failed with HTTP ${status:-000} (curl exit $curl_rc):"
