@@ -65,25 +65,35 @@ SKIP_RE='(^|/)(package-lock\.json|yarn\.lock|pnpm-lock\.yaml|Cargo\.lock|go\.sum
 
 log() { echo "[ai-review $REPO#$PR] $*" >&2; }
 skip() { log "skipping: $1"; echo "$1" > skip_reason.txt; exit 78; }
+fail() { log "ERROR: $1"; exit 1; }
+# Anything that fails without its own handling: say where, then stop. Nothing is posted.
+trap 'log "ERROR: unexpected failure at line $LINENO: $BASH_COMMAND"' ERR
+
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+# In a Docker agent $HOME may not exist or be writable; keep gh's config out of it.
+export GH_CONFIG_DIR=$WORK/gh-config
 
 # --- 0. Tools ---------------------------------------------------------------
 # gh is a single binary. If the agent doesn't have it, fetch the latest release.
 if ! command -v gh >/dev/null; then
-  case $(uname -m) in x86_64) arch=amd64 ;; aarch64|arm64) arch=arm64 ;; *) arch=$(uname -m) ;; esac
-  ver=$(curl -fsSL https://api.github.com/repos/cli/cli/releases/latest | jq -r .tag_name)
-  log "gh not found, installing gh ${ver} into ~/.local/bin"
-  mkdir -p ~/.local/bin
-  curl -fsSL "https://github.com/cli/cli/releases/download/${ver}/gh_${ver#v}_linux_${arch}.tar.gz" \
-    | tar -xz -C ~/.local/bin --strip-components=2 "gh_${ver#v}_linux_${arch}/bin/gh"
-  export PATH=~/.local/bin:$PATH
+  bindir=${TMPDIR:-/tmp}/ai-review-bin
+  export PATH=$bindir:$PATH
+  if ! command -v gh >/dev/null; then
+    case $(uname -m) in x86_64) arch=amd64 ;; aarch64|arm64) arch=arm64 ;; *) arch=$(uname -m) ;; esac
+    ver=$(curl -fsSL https://api.github.com/repos/cli/cli/releases/latest | jq -r .tag_name) \
+      || fail "gh is not installed, and looking up its latest release failed"
+    log "gh not found, installing gh ${ver} into $bindir"
+    mkdir -p "$bindir"
+    curl -fsSL "https://github.com/cli/cli/releases/download/${ver}/gh_${ver#v}_linux_${arch}.tar.gz" \
+      | tar -xz -C "$bindir" --strip-components=2 "gh_${ver#v}_linux_${arch}/bin/gh" \
+      || fail "gh is not installed, and downloading it failed"
+  fi
 fi
 for tool in gh jq curl perl; do
-  command -v "$tool" >/dev/null || { log "$tool is not installed"; exit 1; }
+  command -v "$tool" >/dev/null || fail "$tool is not installed"
 done
-[[ -r $PROMPT_FILE ]] || { log "cannot read $PROMPT_FILE"; exit 1; }
-
-WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+[[ -r $PROMPT_FILE ]] || fail "cannot read $PROMPT_FILE"
 
 # --- 1. Should this PR be reviewed? -----------------------------------------
 owner=${REPO%%/*}
@@ -92,7 +102,7 @@ if [[ -n ${ORG:-} && ${owner,,} != "${ORG,,}" ]]; then
   skip "$REPO is not in organization $ORG"
 fi
 
-topics=$(gh api "repos/$REPO" --jq '.topics[]')
+topics=$(gh api "repos/$REPO" --jq '.topics[]') || fail "could not read repository $REPO from GitHub"
 if [[ ${SKIP_OPT_IN:-0} == 1 ]]; then
   log "opt-in check bypassed (SKIP_OPT_IN=1)"
 elif [[ -n $AI_REVIEW_REPOS && $name =~ $AI_REVIEW_REPOS ]]; then
@@ -106,16 +116,20 @@ else
 fi
 
 gh pr view "$PR" --repo "$REPO" \
-  --json title,body,author,baseRefName,headRefOid,isDraft,state > "$WORK/pr.json"
+  --json title,body,author,baseRefName,headRefOid,isDraft,state > "$WORK/pr.json" \
+  || fail "could not read PR $PR from GitHub"
 [[ $(jq -r .state "$WORK/pr.json") == OPEN ]] || skip "PR is not open"
 [[ $(jq -r .isDraft "$WORK/pr.json") == false ]] || skip "PR is a draft"
 HEAD_SHA=$(jq -r .headRefOid "$WORK/pr.json")
 
 # --- 1b. First review, or new commits since an earlier one? -----------------
 # Every review comment ends with a hidden marker holding the commit it reviewed.
-LAST_SHA=$(gh api --paginate "repos/$REPO/issues/$PR/comments" \
-  --jq '.[].body | select(test("<!-- ai-review-sha: [0-9a-f]{40} -->"))
-        | capture("<!-- ai-review-sha: (?<s>[0-9a-f]{40}) -->").s' | tail -n 1)
+# If the comments can't be read, stop: guessing "never reviewed" would post a duplicate full review.
+gh api --paginate "repos/$REPO/issues/$PR/comments" \
+  --jq '.[].body // "" | select(test("<!-- ai-review-sha: [0-9a-f]{40} -->"))
+        | capture("<!-- ai-review-sha: (?<s>[0-9a-f]{40}) -->").s' > "$WORK/marks" \
+  || fail "could not read the PR's comments, so can't tell what was already reviewed"
+LAST_SHA=$(tail -n 1 "$WORK/marks")
 SCOPE=full
 if [[ -n $LAST_SHA ]]; then
   [[ $LAST_SHA != "$HEAD_SHA" ]] || skip "already reviewed at ${HEAD_SHA:0:7}"
@@ -132,22 +146,34 @@ if [[ -n $LAST_SHA ]]; then
 fi
 log "scope: $SCOPE${LAST_SHA:+ (previous review at ${LAST_SHA:0:7})}"
 
-if [[ $SCOPE == incremental ]]; then
-  FILES_URL="repos/$REPO/compare/$LAST_SHA...$HEAD_SHA"; FILES_JQ='.files[]'
-  DIFF_CMD=(gh api -H "Accept: application/vnd.github.diff" "$FILES_URL")
-else
-  FILES_URL="repos/$REPO/pulls/$PR/files"; FILES_JQ='.[]'
-  DIFF_CMD=(gh pr diff "$PR" --repo "$REPO")
-fi
+set_scope() {
+  SCOPE=$1
+  if [[ $SCOPE == incremental ]]; then
+    FILES_URL="repos/$REPO/compare/$LAST_SHA...$HEAD_SHA"; FILES_JQ='.files[]'
+    DIFF_CMD=(gh api -H "Accept: application/vnd.github.diff" "$FILES_URL")
+  else
+    FILES_URL="repos/$REPO/pulls/$PR/files"; FILES_JQ='.[]'
+    DIFF_CMD=(gh pr diff "$PR" --repo "$REPO")
+  fi
+}
 
 # --- 2. The diff ------------------------------------------------------------
 # GitHub refuses very large diffs (over ~20k lines); fall back to stitching
 # together the per-file patches.
-if ! "${DIFF_CMD[@]}" > "$WORK/diff" 2>/dev/null; then
+fetch_diff() {
+  "${DIFF_CMD[@]}" > "$WORK/diff" 2>/dev/null && return 0
   log "diff request failed, building diff from per-file patches"
   gh api --paginate "$FILES_URL" \
     --jq "$FILES_JQ"' | "--- a/\(.filename)\n+++ b/\(.filename)\n\(.patch // "(no patch: binary or too large)")"' \
     > "$WORK/diff"
+}
+
+set_scope "$SCOPE"
+if ! fetch_diff; then
+  [[ $SCOPE == incremental ]] || fail "could not get the PR's diff from GitHub"
+  log "could not get the diff of the new commits; re-reviewing the whole PR instead"
+  set_scope full
+  fetch_diff || fail "could not get the PR's diff from GitHub"
 fi
 [[ -s $WORK/diff ]] || skip "empty diff"
 
@@ -158,7 +184,7 @@ CTX=$WORK/context.txt
   echo "<pr_author>$(jq -r .author.login "$WORK/pr.json")</pr_author>"
   echo "<base_branch>$(jq -r .baseRefName "$WORK/pr.json")</base_branch>"
   echo "<pr_description>"
-  jq -r '.body // ""' "$WORK/pr.json" | head -c 5000
+  jq -r '(.body // "")[0:5000]' "$WORK/pr.json"
   echo "</pr_description>"
   echo
 } > "$CTX"
@@ -181,7 +207,8 @@ budget=$(( MAX_CONTEXT_CHARS - $(wc -c < "$CTX") ))
 
 # Changed files (in the PR, or in the new commits) that still exist.
 gh api --paginate "$FILES_URL" \
-  --jq "$FILES_JQ"' | select(.status != "removed") | .filename' > "$WORK/files"
+  --jq "$FILES_JQ"' | select(.status != "removed") | .filename' > "$WORK/files" \
+  || fail "could not list the changed files"
 total_files=$(wc -l < "$WORK/files")
 included=0
 omitted=()
@@ -221,7 +248,9 @@ log "context: $(wc -c < "$CTX") chars, full contents of $included of $total_file
 # --- 4. Ask the model -------------------------------------------------------
 AUTH=(-H "Authorization: Bearer $API_KEY")
 if [[ -z ${MODEL:-} ]]; then
-  MODEL=$(curl -fsS "${AUTH[@]}" "$BASE_URL/v1/models" | jq -r '.data[0].id')
+  MODEL=$(curl -fsS --max-time 60 "${AUTH[@]}" "$BASE_URL/v1/models" | jq -r '.data[0].id // empty') \
+    || fail "could not reach the model server at $BASE_URL/v1/models (down, starting, or wrong key?)"
+  [[ -n $MODEL ]] || fail "the model server lists no models"
 fi
 log "model: $MODEL"
 
@@ -247,15 +276,18 @@ jq -n --arg model "$MODEL" --argjson max "$MAX_TOKENS" \
 
 status=$(curl -sS -o "$WORK/response.json" -w '%{http_code}' --max-time 900 \
   "${AUTH[@]}" -H "Content-Type: application/json" \
-  --data-binary @"$WORK/request.json" "$BASE_URL/v1/chat/completions")
+  --data-binary @"$WORK/request.json" "$BASE_URL/v1/chat/completions") || true
 if [[ $status != 200 ]]; then
-  log "model request failed with HTTP $status:"; head -c 2000 "$WORK/response.json" >&2; echo >&2
+  # status 000 = no HTTP response at all (connection refused, DNS, timeout)
+  log "model request to $BASE_URL failed with HTTP ${status:-000}:"
+  if [[ -f $WORK/response.json ]]; then head -c 2000 "$WORK/response.json" >&2; echo >&2; fi
   exit 1
 fi
 
 # Drop any inline <think>...</think> reasoning; keep the answer.
-jq -r '.choices[0].message.content // ""' "$WORK/response.json" \
-  | perl -0pe 's/<think>.*?<\/think>\s*//s' > "$WORK/answer"
+jq -r '.choices[0].message.content // ""' "$WORK/response.json" > "$WORK/answer.raw" \
+  || { log "model response is not the expected JSON:"; head -c 2000 "$WORK/response.json" >&2; echo >&2; exit 1; }
+perl -0pe 's/<think>.*?<\/think>\s*//s' "$WORK/answer.raw" > "$WORK/answer"
 if [[ ! -s $WORK/answer ]]; then
   log "model returned an empty answer:"; head -c 2000 "$WORK/response.json" >&2; echo >&2
   exit 1
@@ -268,8 +300,11 @@ fi
 
 # --- 5. Post it -------------------------------------------------------------
 # If more commits arrived while the model was working, a newer build will handle them.
-now_sha=$(gh pr view "$PR" --repo "$REPO" --json headRefOid --jq .headRefOid)
-[[ $now_sha == "$HEAD_SHA" ]] || skip "superseded by newer commit ${now_sha:0:7}"
+if now_sha=$(gh pr view "$PR" --repo "$REPO" --json headRefOid --jq .headRefOid); then
+  [[ $now_sha == "$HEAD_SHA" ]] || skip "superseded by newer commit ${now_sha:0:7}"
+else
+  log "could not re-check the PR's head commit; posting anyway"
+fi
 
 {
   if [[ $SCOPE == incremental ]]; then
@@ -294,5 +329,6 @@ fi
 
 # Always a NEW comment. (Don't use --edit-last: the same bot account posts the
 # doc-preview comments, and --edit-last would overwrite one of those.)
-gh pr comment "$PR" --repo "$REPO" --body-file "$WORK/comment.md"
+gh pr comment "$PR" --repo "$REPO" --body-file "$WORK/comment.md" \
+  || fail "could not post the comment (does the bot token have access to $REPO?)"
 log "posted"

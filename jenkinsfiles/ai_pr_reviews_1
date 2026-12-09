@@ -47,20 +47,18 @@ pipeline {
     }
 
     stages {
-        stage('Checkout jenkins-ci') {
+        // The workspace holds this jenkins-ci repository, checked out automatically by
+        // "Declarative: Checkout SCM" before the container starts. The reviewed code is
+        // read through the GitHub API, never checked out.
+        // Don't deleteDir() here: the workspace is mounted into the Docker container, and
+        // deleting and recreating it leaves the container with a stale mount
+        // ("process apparently never started").
+
+        stage('Review') {
             steps {
                 script {
                     currentBuild.displayName = "#${env.BUILD_NUMBER} ${params.REPO}#${params.PR}"
                 }
-                deleteDir()
-                // 'scm' is this jenkins-ci repository (where this Jenkinsfile came from),
-                // not the repository being reviewed. The reviewed code is read through the GitHub API.
-                checkout scm
-            }
-        }
-
-        stage('Review') {
-            steps {
                 withCredentials([
                     usernamePassword(credentialsId: 'github-cppalliance-bot', usernameVariable: 'GH_USER', passwordVariable: 'GH_TOKEN'),
                     string(credentialsId: 'ai-pr-reviews-pod-url', variable: 'POD_URL'),
