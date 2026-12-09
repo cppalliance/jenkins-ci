@@ -12,11 +12,20 @@
 // Docs: docs/ai-pr-reviews/
 
 pipeline {
+
     agent {
-        node {
-            label 'jenkinspool1'
+        docker {
+            image 'cppalliance/boost_superproject_build:26.04-v1'
+            args '-v /var/lib/jenkins/jenkinsfilecache:/jenkinsfilecache --group-add 151'
+        // label 'jenkinspool1'
         }
     }
+
+    // agent {
+    //     node {
+    //         label 'jenkinspool1'
+    //     }
+    // }
 
     options {
         timeout(time: 30, unit: 'MINUTES')
@@ -29,7 +38,7 @@ pipeline {
         // 2. This file exists on the repository's default branch.
         AI_REVIEW_FILE = '.github/ai-review'
         // 3. The repository name (without the org) matches this regex.
-        AI_REVIEW_REPOS = '^(foobar|kites)$'
+        AI_REVIEW_REPOS = '^(foobar|kites|json)$'
 
         // --- Size limits (see scripts/ai_pr_review.sh) ---
         MAX_CONTEXT_CHARS = '150000'   // diff + full files sent to the model; keep under the pod's --max-model-len
