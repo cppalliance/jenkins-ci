@@ -34,6 +34,7 @@
 #                      AND answer (default 64000). Set to empty to send no cap at all.
 #                      The review's length is set by the prompt, not by this.
 #   MODEL_TIMEOUT      seconds to wait for the model's reply (default 2700)
+#   BUILD_ACTION       default = normal; full = ignore earlier reviews, review the whole PR, always post
 #   DRY_RUN            1 = print the review instead of posting it
 #
 # Exit codes: 0 posted (or printed), 78 skipped on purpose, anything else is an error.
@@ -60,6 +61,8 @@ AI_REVIEW_REPOS=${AI_REVIEW_REPOS:-}
 MAX_CONTEXT_CHARS=${MAX_CONTEXT_CHARS:-150000}
 MAX_FILE_CHARS=${MAX_FILE_CHARS:-40000}
 MODEL_TIMEOUT=${MODEL_TIMEOUT:-2700}
+BUILD_ACTION=${BUILD_ACTION:-default}
+[[ $BUILD_ACTION == default || $BUILD_ACTION == full ]] || { echo "BUILD_ACTION must be default or full" >&2; exit 1; }
 MAX_TOKENS=${MAX_TOKENS-64000}   # unset -> 64000; set but empty -> no cap
 [[ -z $MAX_TOKENS || $MAX_TOKENS =~ ^[0-9]+$ ]] || { echo "MAX_TOKENS must be a number or empty" >&2; exit 1; }
 BASE_URL=${POD_URL%/}
@@ -135,6 +138,10 @@ gh api --paginate "repos/$REPO/issues/$PR/comments" \
         | capture("<!-- ai-review-sha: (?<s>[0-9a-f]{40}) -->").s' > "$WORK/marks" \
   || fail "could not read the PR's comments, so can't tell what was already reviewed"
 LAST_SHA=$(tail -n 1 "$WORK/marks")
+if [[ $BUILD_ACTION == full && -n $LAST_SHA ]]; then
+  log "BUILD_ACTION=full: ignoring the earlier review at ${LAST_SHA:0:7}, reviewing the whole PR as new"
+  LAST_SHA=""
+fi
 SCOPE=full
 if [[ -n $LAST_SHA ]]; then
   [[ $LAST_SHA != "$HEAD_SHA" ]] || skip "already reviewed at ${HEAD_SHA:0:7}"

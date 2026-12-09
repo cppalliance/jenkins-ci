@@ -41,7 +41,7 @@ How it works: [ARCHITECTURE.md](ARCHITECTURE.md). For users: [USERS.md](USERS.md
 
 - **Opt a repo in by name:** edit `AI_REVIEW_REPOS` in `jenkinsfiles/ai_pr_reviews_1`, merge. Takes effect on the next build.
 - **Change the prompt:** edit `scripts/ai_pr_review_prompt.md`, merge.
-- **Re-run a review:** job → Build with Parameters → set `REPO` (e.g. `cppalliance/capy`) and `PR`. The opt-in check still applies, and so does the "already reviewed at this commit" check. To force a fresh full review, delete the bot's AI review comments on the PR first; with no marker left, the next run starts over.
+- **Re-run a review:** job → Build with Parameters → set `REPO` (e.g. `cppalliance/capy`) and `PR`. With `BUILD_ACTION=default` it behaves like a webhook build, so an already-reviewed commit is skipped. With `BUILD_ACTION=full` it ignores earlier reviews and posts a fresh full review; later pushes are then compared against that one. The opt-in check applies either way.
 - **One review per PR only:** set `INCREMENTAL_MODE=skip` at the top of `scripts/ai_pr_review.sh`.
 - **Change the model:** set the `MODEL` parameter default, or leave it empty to use whatever the pod serves. To use OpenRouter instead of the pod, set the pod-url credential to `https://openrouter.ai/api`, the pod-key to an OpenRouter key, and `MODEL` to an OpenRouter model id.
 
