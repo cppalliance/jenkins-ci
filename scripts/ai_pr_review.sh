@@ -28,8 +28,8 @@
 #   SKIP_OPT_IN        1 = review even if the repository has not opted in
 #   MODEL              model name; default: first model listed by /v1/models
 #   PROMPT_FILE        system prompt; default: ai_pr_review_prompt.md beside this script
-#   MAX_CONTEXT_CHARS  total size of diff + files sent, in characters (default 150000, ~40-50k tokens)
-#   MAX_FILE_CHARS     don't send the full contents of a file bigger than this (default 40000)
+#   MAX_CONTEXT_CHARS  total size of diff + files sent, in characters (default 500000, ~140k tokens)
+#   MAX_FILE_CHARS     don't send the full contents of a file bigger than this (default 150000)
 #   MAX_TOKENS         runaway guard: cap on everything the model generates, thinking
 #                      AND answer (default 128000). 'none' (or empty) sends no cap at all.
 #                      The review's length is set by the prompt, not by this.
@@ -61,8 +61,8 @@ AI_REVIEW_TOPIC=${AI_REVIEW_TOPIC:-ai-review}
 AI_REVIEW_LABEL=${AI_REVIEW_LABEL:-ai-review}
 AI_REVIEW_FILE=${AI_REVIEW_FILE:-.github/ai-review}
 AI_REVIEW_REPOS=${AI_REVIEW_REPOS:-}
-MAX_CONTEXT_CHARS=${MAX_CONTEXT_CHARS:-150000}
-MAX_FILE_CHARS=${MAX_FILE_CHARS:-40000}
+MAX_CONTEXT_CHARS=${MAX_CONTEXT_CHARS:-500000}
+MAX_FILE_CHARS=${MAX_FILE_CHARS:-150000}
 MODEL_TIMEOUT=${MODEL_TIMEOUT:-1800}
 # Default to '75' (same as 'xhigh' on vLLM's 1-100 scale).
 REASONING_EFFORT=${REASONING_EFFORT:-75}

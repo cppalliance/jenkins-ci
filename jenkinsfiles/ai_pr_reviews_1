@@ -41,9 +41,10 @@ pipeline {
         AI_REVIEW_REPOS = '^(foobar|kites|json)$'
 
         // --- Size & reasoning limits (see scripts/ai_pr_review.sh) ---
-        // Keep context moderate for fast prefill/decode; raise once latency looks good.
-        MAX_CONTEXT_CHARS = '250000'   // diff + full files sent to the model (~65k tokens)
-        MAX_FILE_CHARS = '80000'       // a single larger file is sent as diff only
+        // For --max-model-len 393216 with MAX_TOKENS=128000 reserved for output, ~264k prompt
+        // tokens remain; 500k chars is ~140k tokens typical (~200k worst-case).
+        MAX_CONTEXT_CHARS = '500000'   // diff + full files sent to the model (~140k tokens)
+        MAX_FILE_CHARS = '150000'      // a single larger file is sent as diff only
         MODEL_TIMEOUT = '1800'         // seconds to wait for the model's reply (30 min)
         // Reasoning effort: vLLM accepts integers '1'..'100' (or low=25, high=50, xhigh=75, max=100, none).
         // Note: if pointing POD_URL at OpenRouter instead of vLLM, use a word (low, high, xhigh, none).
