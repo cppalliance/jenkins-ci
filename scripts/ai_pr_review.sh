@@ -58,6 +58,7 @@ export GH_TOKEN
 SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 PROMPT_FILE=${PROMPT_FILE:-$SCRIPT_DIR/ai_pr_review_prompt.md}
 AI_REVIEW_TOPIC=${AI_REVIEW_TOPIC:-ai-review}
+AI_REVIEW_LABEL=${AI_REVIEW_LABEL:-ai-review}
 AI_REVIEW_FILE=${AI_REVIEW_FILE:-.github/ai-review}
 AI_REVIEW_REPOS=${AI_REVIEW_REPOS:-}
 MAX_CONTEXT_CHARS=${MAX_CONTEXT_CHARS:-150000}
@@ -118,6 +119,13 @@ owner=${REPO%%/*}
 name=${REPO#*/}
 if [[ -n ${ORG:-} && ${owner,,} != "${ORG,,}" ]]; then
   skip "$REPO is not in organization $ORG"
+fi
+
+# Adding the `ai-review` label on a PR requests a fresh full review on demand
+# (works even on draft PRs or repos that haven't opted in repo-wide).
+if [[ ${ACTION:-} == labeled && ${LABEL:-} == "$AI_REVIEW_LABEL" ]]; then
+  log "triggered by PR label '$LABEL': running full review"
+  BUILD_ACTION=full
 fi
 
 if [[ $BUILD_ACTION == full ]]; then
@@ -631,3 +639,15 @@ fi
 gh pr comment "$PR" --repo "$REPO" --body-file "$WORK/comment.md" \
   || fail "could not post the comment (does the bot token have access to $REPO?)"
 log "posted"
+
+# If triggered by adding the PR label, try to remove the label so it can be added
+# again later. Best-effort only: if the bot only has Read access on this repo,
+# removal will fail with 403 and users can remove/re-add the label manually.
+if [[ ${ACTION:-} == labeled && -n ${LABEL:-} ]]; then
+  enc_label=$(jq -rn --arg l "$LABEL" '$l | @uri')
+  if gh api -X DELETE "repos/$REPO/issues/$PR/labels/$enc_label" >/dev/null 2>&1; then
+    log "removed label '$LABEL' from PR"
+  else
+    log "note: could not remove label '$LABEL' (bot may lack Write/Triage access; remove and re-add manually to re-trigger)"
+  fi
+fi

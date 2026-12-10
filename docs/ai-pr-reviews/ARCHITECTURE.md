@@ -33,8 +33,8 @@ The existing doc-preview jobs are one multibranch job per repository, using the 
 
 ### One build, step by step
 
-1. **Webhook.** A pull request event arrives at `/generic-webhook-trigger/invoke?token=...`. The token identifies the job. The trigger reads `repository.full_name`, `pull_request.number`, `action`, `pull_request.draft`, and the `X-GitHub-Event` header.
-2. **Filter.** Only `pull_request` events with action `opened`, `reopened`, `ready_for_review`, or `synchronize` (new commits), on non-draft PRs, start a build. Everything else (comments, labels, the webhook's ping, ...) is dropped without creating a build.
+1. **Webhook.** A pull request event arrives at `/generic-webhook-trigger/invoke?token=...`. The token identifies the job. The trigger reads `repository.full_name`, `pull_request.number`, `action`, `pull_request.draft`, `label.name`, and the `X-GitHub-Event` header.
+2. **Filter.** Only `pull_request` events with action `opened`, `reopened`, `ready_for_review`, or `synchronize` (new commits) on non-draft PRs — OR `labeled` with label `ai-review` (even on drafts) — start a build. Everything else (comments, other labels, `unlabeled`, the webhook's ping, ...) is dropped without creating a build.
 3. **Organization check.** The script skips repositories outside `ORG`. This is how the same job moves from the test org to production: change one parameter.
 4. **Opt-in check.** The repository is reviewed if any one of these is true:
    - it has the GitHub topic `ai-review`

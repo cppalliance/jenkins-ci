@@ -41,7 +41,7 @@ How it works: [ARCHITECTURE.md](ARCHITECTURE.md). For users: [USERS.md](USERS.md
 
 - **Opt a repo in by name:** edit `AI_REVIEW_REPOS` in `jenkinsfiles/ai_pr_reviews_1`, merge. Takes effect on the next build.
 - **Change the prompt:** edit `scripts/ai_pr_review_prompt.md`, merge.
-- **Re-run a review (or force one on any open PR):** job → Build with Parameters → set `REPO` (e.g. `cppalliance/capy`) and `PR`. With `BUILD_ACTION=default` it behaves like a webhook build (requires opt-in, skips drafts, skips already-reviewed commits). With `BUILD_ACTION=full` it acts as an admin override: bypasses opt-in, allows draft PRs, ignores earlier review markers, and posts a fresh full review.
+- **Re-run a review (or force one on any open PR):** either add the `ai-review` label on the PR in GitHub, or in Jenkins go to job → Build with Parameters → set `REPO` (e.g. `cppalliance/capy`) and `PR`. With `BUILD_ACTION=default` it behaves like a normal webhook build (requires opt-in, skips drafts, skips already-reviewed commits). With `BUILD_ACTION=full` (or the `ai-review` label) it bypasses opt-in, allows draft PRs, ignores earlier review markers, and posts a fresh full review. After a label-triggered review, the script tries to remove the `ai-review` label on a best-effort basis (succeeds if the bot has Triage/Write access; logs a note and still succeeds if the bot only has Read access).
 - **One review per PR only:** set `INCREMENTAL_MODE=skip` at the top of `scripts/ai_pr_review.sh`.
 - **Change the model:** set the `MODEL` parameter default, or leave it empty to use whatever the pod serves. To use OpenRouter instead of the pod, set the pod-url credential to `https://openrouter.ai/api`, the pod-key to an OpenRouter key, and `MODEL` to an OpenRouter model id.
 

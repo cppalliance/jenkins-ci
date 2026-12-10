@@ -18,7 +18,8 @@ To turn it off, undo whichever one you used.
 
 - When a pull request is opened (or marked **Ready for review**), it gets one full review.
 - When you push more commits, only the new commits are reviewed, and the bot comments only if it finds a real problem in them. Clean pushes stay quiet.
-- Not on draft PRs.
+- Draft PRs are skipped automatically.
+- **Request a full review at any time:** add the label `ai-review` to the PR (works on drafts too, and even if the repo hasn't opted in). If the bot has write/triage access it removes the label afterward; otherwise remove and re-add the label to run another full review later.
 
 ### Good to know
 
