@@ -274,6 +274,9 @@ while IFS= read -r path; do
 done < "$WORK/files"
 
 if (( ${#omitted[@]} )); then
+  for item in "${omitted[@]}"; do
+    log "omitted full file: $item"
+  done
   {
     echo "<files_not_included reason=\"only their diff is shown\">"
     printf '%s\n' "${omitted[@]}"
