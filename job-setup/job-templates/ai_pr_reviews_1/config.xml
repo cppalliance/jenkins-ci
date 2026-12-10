@@ -40,7 +40,7 @@
         </hudson.model.StringParameterDefinition>
         <hudson.model.ChoiceParameterDefinition>
           <name>BUILD_ACTION</name>
-          <description>default = normal behavior (first review, or only the new commits, or skip if already reviewed). full = ignore earlier reviews and review the whole PR again, as if it were new; always posts. Webhook builds always use default.</description>
+          <description>default = normal behavior (requires opt-in and non-draft; runs first review, incremental review, or skips if already reviewed). full = admin override (bypasses opt-in, draft, and earlier-review checks; reviews the whole PR and always posts). Webhook builds always use default.</description>
           <choices class="java.util.Arrays$ArrayList">
             <a class="string-array">
               <string>default</string>

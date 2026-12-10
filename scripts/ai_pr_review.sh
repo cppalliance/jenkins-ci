@@ -35,7 +35,8 @@
 #                      The review's length is set by the prompt, not by this.
 #   REASONING_EFFORT   'low', 'high' (default), 'xhigh', 'max', 1-100, 'none', or 'default'
 #   MODEL_TIMEOUT      seconds to wait for the model's reply (default 1800)
-#   BUILD_ACTION       default = normal; full = ignore earlier reviews, review the whole PR, always post
+#   BUILD_ACTION       default = normal; full = admin override (bypasses opt-in, draft,
+#                      and earlier-review checks; reviews the whole PR and always posts)
 #   DRY_RUN            1 = print the review instead of posting it
 #
 # Exit codes: 0 posted (or printed), 78 skipped on purpose, anything else is an error.
@@ -119,24 +120,31 @@ if [[ -n ${ORG:-} && ${owner,,} != "${ORG,,}" ]]; then
   skip "$REPO is not in organization $ORG"
 fi
 
-topics=$(gh api "repos/$REPO" --jq '.topics[]') || fail "could not read repository $REPO from GitHub"
-if [[ ${SKIP_OPT_IN:-0} == 1 ]]; then
+if [[ $BUILD_ACTION == full ]]; then
+  log "BUILD_ACTION=full: bypassing opt-in check"
+elif [[ ${SKIP_OPT_IN:-0} == 1 ]]; then
   log "opt-in check bypassed (SKIP_OPT_IN=1)"
 elif [[ -n $AI_REVIEW_REPOS && $name =~ $AI_REVIEW_REPOS ]]; then
   log "opted in: name matches AI_REVIEW_REPOS"
-elif grep -qxF "$AI_REVIEW_TOPIC" <<< "$topics"; then
-  log "opted in: topic $AI_REVIEW_TOPIC"
-elif gh api "repos/$REPO/contents/$AI_REVIEW_FILE" --silent 2>/dev/null; then
-  log "opted in: file $AI_REVIEW_FILE"
 else
-  skip "$REPO has not opted in"
+  topics=$(gh api "repos/$REPO" --jq '.topics[]') || fail "could not read repository $REPO from GitHub"
+  if grep -qxF "$AI_REVIEW_TOPIC" <<< "$topics"; then
+    log "opted in: topic $AI_REVIEW_TOPIC"
+  elif gh api "repos/$REPO/contents/$AI_REVIEW_FILE" --silent 2>/dev/null; then
+    log "opted in: file $AI_REVIEW_FILE"
+  else
+    skip "$REPO has not opted in"
+  fi
 fi
 
 gh pr view "$PR" --repo "$REPO" \
   --json title,body,author,baseRefName,headRefOid,isDraft,state > "$WORK/pr.json" \
   || fail "could not read PR $PR from GitHub"
 [[ $(jq -r .state "$WORK/pr.json") == OPEN ]] || skip "PR is not open"
-[[ $(jq -r .isDraft "$WORK/pr.json") == false ]] || skip "PR is a draft"
+if [[ $(jq -r .isDraft "$WORK/pr.json") == true ]]; then
+  [[ $BUILD_ACTION == full ]] || skip "PR is a draft"
+  log "BUILD_ACTION=full: reviewing draft PR"
+fi
 HEAD_SHA=$(jq -r .headRefOid "$WORK/pr.json")
 
 # --- 1b. First review, or new commits since an earlier one? -----------------
