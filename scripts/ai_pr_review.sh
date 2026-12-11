@@ -23,7 +23,8 @@
 # Optional environment:
 #   ORG                only review repositories in this organization (default: any)
 #   AI_REVIEW_TOPIC    opt-in: repository topic (default ai-review)
-#   AI_REVIEW_FILE     opt-in: file on the default branch (default .github/ai-review)
+#   AI_REVIEW_FILE     opt-in / repo guidelines file on the default branch (default .github/ai-review;
+#                      .github/ai-review.md and ai-review.md are also checked automatically)
 #   AI_REVIEW_REPOS    opt-in: regex matched against the repository name (default: none)
 #   AI_REVIEW_EXTRA_ACCOUNTS  regex of extra GitHub accounts (users/orgs) allowed outside ORG
 #                             (repositories still opt in via topic, file, or AI_REVIEW_REPOS)
@@ -139,6 +140,30 @@ if [[ ${ACTION:-} == labeled && ${LABEL:-} == "$AI_REVIEW_LABEL" ]]; then
   BUILD_ACTION=full
 fi
 
+# Candidate repo config/guidelines files on the default branch.
+# Any one of them opts the repository in; if non-empty, its contents are also sent
+# to the model as repository-wide review guidelines.
+AI_REVIEW_FILES=("$AI_REVIEW_FILE")
+for alt in .github/ai-review .github/ai-review.md ai-review.md; do
+  [[ " ${AI_REVIEW_FILES[*]} " == *" $alt "* ]] || AI_REVIEW_FILES+=("$alt")
+done
+REPO_GUIDE_PATH=""
+find_repo_review_file() {
+  local f enc
+  for f in "${AI_REVIEW_FILES[@]}"; do
+    [[ -n $f ]] || continue
+    enc=$(jq -rn --arg p "$f" '$p | split("/") | map(@uri) | join("/")')
+    if gh api -H "Accept: application/vnd.github.raw+json" \
+         "repos/$REPO/contents/$enc" > "$WORK/repo_guide.raw" 2>/dev/null \
+       && ! jq -e 'type == "array" and (.[0] | type == "object" and has("git_url"))' \
+            "$WORK/repo_guide.raw" >/dev/null 2>&1; then
+      REPO_GUIDE_PATH=$f
+      return 0
+    fi
+  done
+  return 1
+}
+
 if [[ $BUILD_ACTION == full ]]; then
   log "BUILD_ACTION=full: bypassing opt-in check"
 elif [[ ${SKIP_OPT_IN:-0} == 1 ]]; then
@@ -149,8 +174,8 @@ else
   topics=$(gh api "repos/$REPO" --jq '.topics[]') || fail "could not read repository $REPO from GitHub"
   if grep -qxF "$AI_REVIEW_TOPIC" <<< "$topics"; then
     log "opted in: topic $AI_REVIEW_TOPIC"
-  elif gh api "repos/$REPO/contents/$AI_REVIEW_FILE" --silent 2>/dev/null; then
-    log "opted in: file $AI_REVIEW_FILE"
+  elif find_repo_review_file; then
+    log "opted in: file $REPO_GUIDE_PATH"
   else
     skip "$REPO has not opted in"
   fi
@@ -168,11 +193,14 @@ HEAD_SHA=$(jq -r .headRefOid "$WORK/pr.json")
 
 # --- 1b. First review, or new commits since an earlier one? -----------------
 # Every review comment ends with a hidden marker holding the commit it reviewed.
-# If the comments can't be read, stop: guessing "never reviewed" would post a duplicate full review.
+# Save the full comments JSON too so trusted PR discussion can be included as context
+# at zero extra API calls. If comments can't be read, stop rather than risk duplicates.
 gh api --paginate "repos/$REPO/issues/$PR/comments" \
-  --jq '.[].body // "" | select(test("<!-- ai-review-sha: [0-9a-f]{40} -->"))
-        | capture("<!-- ai-review-sha: (?<s>[0-9a-f]{40}) -->").s' > "$WORK/marks" \
+  | jq -s 'add // []' > "$WORK/comments.json" \
   || fail "could not read the PR's comments, so can't tell what was already reviewed"
+jq -r '.[].body // "" | select(test("<!-- ai-review-sha: [0-9a-f]{40} -->"))
+       | capture("<!-- ai-review-sha: (?<s>[0-9a-f]{40}) -->").s' \
+  "$WORK/comments.json" > "$WORK/marks"
 LAST_SHA=$(tail -n 1 "$WORK/marks")
 if [[ $BUILD_ACTION == full && -n $LAST_SHA ]]; then
   log "BUILD_ACTION=full: ignoring the earlier review at ${LAST_SHA:0:7}, reviewing the whole PR as new"
@@ -227,15 +255,86 @@ fi
 
 # --- 3. Assemble the context, within the budget -----------------------------
 CTX=$WORK/context.txt
+pr_author=$(jq -r '.author.login // ""' "$WORK/pr.json")
 {
   echo "<pr_title>$(jq -r .title "$WORK/pr.json")</pr_title>"
-  echo "<pr_author>$(jq -r .author.login "$WORK/pr.json")</pr_author>"
+  echo "<pr_author>$pr_author</pr_author>"
   echo "<base_branch>$(jq -r .baseRefName "$WORK/pr.json")</base_branch>"
   echo "<pr_description>"
   jq -r '(.body // "")[0:5000]' "$WORK/pr.json"
   echo "</pr_description>"
   echo
 } > "$CTX"
+
+# Optional repository-wide review guidelines (.github/ai-review, .github/ai-review.md,
+# or ai-review.md on the repository's default branch — never from the untrusted PR head).
+[[ -n $REPO_GUIDE_PATH ]] || find_repo_review_file || true
+if [[ -n $REPO_GUIDE_PATH && -s $WORK/repo_guide.raw ]] \
+   && grep -qI . "$WORK/repo_guide.raw" \
+   && grep -q '[^[:space:]]' "$WORK/repo_guide.raw"; then
+  head -c 10000 "$WORK/repo_guide.raw" > "$WORK/repo_guide.txt"
+  guide_chars=$(wc -c < "$WORK/repo_guide.txt")
+  log "repo guidelines: $REPO_GUIDE_PATH ($guide_chars chars)"
+  {
+    echo "<repo_guidelines path=\"$REPO_GUIDE_PATH\">"
+    cat "$WORK/repo_guide.txt"
+    echo
+    echo "</repo_guidelines>"
+    echo
+  } >> "$CTX"
+fi
+
+# Trusted PR discussion from the already-fetched comments (OWNER / MEMBER / COLLABORATOR /
+# PR author, plus our own earlier AI reviews so replies like "point #2 is intentional"
+# have context; other bots, doc-preview comments, and strangers on public repos are skipped).
+jq -r --arg pr_author "$pr_author" --arg bot_user "${GH_USER:-}" --arg scope "$SCOPE" '
+  def clean_ai:
+    gsub("<!-- ai-review-sha: [0-9a-f]{40} -->"; "") | gsub("^\\s+|\\s+$"; "");
+  def safe_tag:
+    gsub("</pr_discussion>"; "</pr_discussion_escaped>");
+  [ .[]
+    | (.body // "") as $b
+    | (.user.login // "unknown") as $u
+    | (.author_association // "NONE") as $assoc
+    | if ($b | test("<!-- ai-review-sha: [0-9a-f]{40} -->")) then
+        {role: "previous_ai_review", author: $u, created_at: (.created_at // ""), body: ($b | clean_ai | safe_tag | .[0:2500])}
+      elif ((.user.type // "User") != "User")
+           or ($u | endswith("[bot]"))
+           or ($bot_user != "" and $u == $bot_user)
+           or (($b | gsub("\\s+"; "")) == "") then
+        empty
+      elif ($assoc == "OWNER" or $assoc == "MEMBER" or $assoc == "COLLABORATOR") then
+        {role: $assoc, author: $u, created_at: (.created_at // ""), body: ($b | safe_tag | .[0:1500])}
+      elif ($pr_author != "" and $u == $pr_author) then
+        {role: "PR_AUTHOR", author: $u, created_at: (.created_at // ""), body: ($b | safe_tag | .[0:1500])}
+      else
+        empty
+      end
+  ] as $all
+  | ([$all[] | select(.role != "previous_ai_review")] | length) as $human_count
+  | if ($human_count == 0 and $scope == "full") then
+      ""
+    else
+      ( [$all | to_entries[] | select(.value.role == "previous_ai_review") | .key] | .[:-2] ) as $drop_idx
+      | [ $all | to_entries[] | .key as $k | select(($drop_idx | index($k)) == null) | .value ]
+      | .[-15:]
+      | map("[\(.role) \(.author) \(.created_at)]\n\(.body)")
+      | join("\n\n---\n\n")
+    end
+' "$WORK/comments.json" > "$WORK/discussion.raw"
+
+if grep -q '[^[:space:]]' "$WORK/discussion.raw"; then
+  head -c 15000 "$WORK/discussion.raw" > "$WORK/discussion.txt"
+  disc_chars=$(wc -c < "$WORK/discussion.txt")
+  log "PR discussion context: $disc_chars chars"
+  {
+    echo "<pr_discussion note=\"existing comments on this PR from maintainers, collaborators, the PR author, and earlier AI reviews\">"
+    cat "$WORK/discussion.txt"
+    echo
+    echo "</pr_discussion>"
+    echo
+  } >> "$CTX"
+fi
 
 budget=$(( MAX_CONTEXT_CHARS - $(wc -c < "$CTX") ))
 diff_size=$(wc -c < "$WORK/diff")

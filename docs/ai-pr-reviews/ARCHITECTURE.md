@@ -38,7 +38,7 @@ The existing doc-preview jobs are one multibranch job per repository, using the 
 3. **Organization check.** The script skips repositories outside `ORG` (unless the owner matches `AI_REVIEW_EXTRA_ACCOUNTS` in the Jenkinsfile, which lets selected external accounts use the same job via `/ai-review-webhook?key=...` in nginx). This is also how the job moves from the test org to production: change one parameter.
 4. **Opt-in check.** The repository is reviewed if any one of these is true:
    - it has the GitHub topic `ai-review`
-   - the file `.github/ai-review` exists on its default branch
+   - `.github/ai-review`, `.github/ai-review.md`, or `ai-review.md` exists on its default branch
    - its name matches the regex `AI_REVIEW_REPOS` in the Jenkinsfile
 
    Otherwise the build ends as `NOT_BUILT` with the reason in the build description.
@@ -52,6 +52,8 @@ The existing doc-preview jobs are one multibranch job per repository, using the 
    A follow-up review is posted **only if the model reports a real problem**. The model is told to answer `NO_ISSUES` otherwise, and the build then ends `NOT_BUILT`. A quiet follow-up leaves no marker, so the next push is compared against the last *posted* review and covers all commits since then.
 6. **Context.** Through the GitHub API, with no checkout of the reviewed repository:
    - PR title, author, base branch, description
+   - optional repository-wide guidelines from `.github/ai-review`, `.github/ai-review.md`, or `ai-review.md` on the default branch (if non-empty)
+   - trusted existing PR comments (`OWNER` / `MEMBER` / `COLLABORATOR` / PR author, plus earlier AI reviews, from the comments response already fetched in step 5; other bots and drive-by commenters are excluded)
    - the diff: the whole PR (`gh pr diff`), or only the new commits for a follow-up
    - the full contents of each changed file at the PR's head commit, so the model sees the code around each change, not only the changed lines
 

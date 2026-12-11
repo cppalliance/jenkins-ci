@@ -9,10 +9,15 @@ It is opt-in, per repository.
 Do any one of these:
 
 - **Topic:** on the repository's main page, click the gear next to **About** and add the topic `ai-review`.
-- **File:** add an empty file `.github/ai-review` to the default branch.
+- **File:** add `.github/ai-review`, `.github/ai-review.md`, or `ai-review.md` to the default branch (empty, or containing repository-specific review guidelines — see below).
 - **Ask:** open an issue in [cppalliance/jenkins-ci](https://github.com/cppalliance/jenkins-ci) and we'll add the repository to the list.
 
 To turn it off, undo whichever one you used.
+
+### Giving feedback or custom rules
+
+- **On a single PR:** write a normal comment in the PR explaining why a point is intentional or a false positive. Typing a comment does not trigger a run on its own, so there is no back-and-forth chatter — if more commits are pushed later (or you add the `ai-review` label to re-run), the bot reads comments from maintainers, collaborators, and the PR author and avoids repeating dismissed points.
+- **Across the whole repository:** put plain-English notes in `.github/ai-review`, `.github/ai-review.md`, or `ai-review.md` on the default branch (for example, *"C++20 standalone without Boost headers"* or *"`detail::frame_pool` is single-threaded; do not flag missing locks"*). Those notes are included on every review in that repository, even if you opted in via the `ai-review` topic.
 
 ### When it runs
 
