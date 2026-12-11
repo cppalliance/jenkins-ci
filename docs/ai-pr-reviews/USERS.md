@@ -26,3 +26,27 @@ To turn it off, undo whichever one you used.
 - The review is advice from a language model, and it can be wrong. A human review still decides.
 - The model sees the PR's title, description, diff, and the full text of the changed files. Not the rest of the repository.
 - Questions or a bad review? Open an issue in [cppalliance/jenkins-ci](https://github.com/cppalliance/jenkins-ci).
+
+### Other organizations or accounts
+
+Repositories outside `cppalliance` need an administrator to enable your GitHub account or organization first, and give you a webhook URL in the format:
+
+```text
+https://jenkins.cppalliance.org:8443/ai-review-webhook?key=<your_key>
+```
+
+Once you have that URL:
+
+1. **Open webhook settings** on GitHub and click **Add webhook**:
+   - **Single repository** (personal account or one repo): `https://github.com/<account>/<repo>/settings/hooks` (for example `https://github.com/acme_corp/my-library/settings/hooks`)
+   - **Whole GitHub organization:** `https://github.com/organizations/<org>/settings/hooks` (for example `https://github.com/organizations/acme_corp/settings/hooks`)
+2. **Fill in the webhook form:**
+   - **Payload URL:** paste your `https://jenkins.cppalliance.org:8443/ai-review-webhook?key=...` URL.
+   - **Content type:** select **`application/json`** *(important — the default `application/x-www-form-urlencoded` will not work)*.
+   - **Secret:** leave blank (the `key` in the URL authenticates the request).
+   - **SSL verification:** leave **Enable SSL verification** selected.
+   - **Which events would you like to trigger this webhook?** select **Let me select individual events**, uncheck **Pushes**, and check **Pull requests** (only **Pull requests** should be checked).
+   - Leave **Active** checked and click **Add webhook**.
+3. **Add the `ai-review` topic to each repository you want reviewed:** on the repository's main page (for example `https://github.com/acme_corp/my-library`), click the gear icon next to **About** (top right), type **`ai-review`** into **Topics**, and click **Save changes**.
+4. **Private repositories only:** go to `Settings → Collaborators` (`https://github.com/<account>/<repo>/settings/access`) and invite the review bot account with **Read** access so it can read PRs and post comments.
+

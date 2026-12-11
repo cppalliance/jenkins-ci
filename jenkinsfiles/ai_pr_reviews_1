@@ -39,6 +39,9 @@ pipeline {
         AI_REVIEW_FILE = '.github/ai-review'
         // 3. The repository name (without the org) matches this regex.
         AI_REVIEW_REPOS = '^(foobar|kites|json)$'
+        // 4. Extra GitHub accounts (users or orgs) allowed outside ORG, matched against
+        //    the account name. Repositories under these accounts still opt in via topic/file/list.
+        AI_REVIEW_EXTRA_ACCOUNTS = '^(anarthal|acme_corp)$'
 
         // --- Size & reasoning limits (see scripts/ai_pr_review.sh) ---
         // For --max-model-len 393216 with MAX_TOKENS=128000 reserved for output, ~264k prompt

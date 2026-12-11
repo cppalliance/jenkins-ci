@@ -1,0 +1,70 @@
+# Per-user webhook keys for /ai-review-webhook live outside git in:
+#     /etc/nginx/secrets/ai-review-tokens.conf   (mode 0600)
+#
+# Complete example of /etc/nginx/secrets/ai-review-tokens.conf:
+#
+#   # Jenkins's real Generic Webhook Trigger token (credential ai-pr-reviews-webhook-token):
+#   map "" $ai_review_jenkins_token {
+#       default "PUT_REAL_JENKINS_WEBHOOK_TOKEN_HERE";
+#   }
+#
+#   # Per-client keys handed to external accounts (?key=<random_hex_from_openssl_rand_hex_20>):
+#   map $arg_key $ai_review_client {
+#       default "";
+#       "e4b90123456789abcdef0123456789abcdef0123" "jimmy";
+#       "91a20123456789abcdef0123456789abcdef0123" "alice";
+#   }
+include /etc/nginx/secrets/ai-review-tokens.conf;
+
+server {
+    listen 80;
+    listen [::]:80;
+    access_log /var/log/nginx/jenkins.access.log;
+    error_log /var/log/nginx/jenkins.error.log;
+    server_name jenkins.cppalliance.org;
+    location '/localscripts' {
+        root /var/www;
+        }
+    location '/.well-known/acme-challenge' {
+        default_type "text/plain";
+        root /var/www/letsencrypt;
+    }
+    location / {
+         return 301 https://jenkins.cppalliance.org:8443$request_uri;
+    }
+}
+
+server {
+    access_log /var/log/nginx/jenkins.ssl.access.log;
+    error_log /var/log/nginx/jenkins.ssl.error.log;
+    listen 8443 ssl default_server;
+    listen [::]:8443 ssl default_server;
+    deny 23.155.44.163;      # just the attacker
+    deny 23.155.44.0/24;   # or its neighborhood
+    deny 23.0.0.0/8;       # or all of 23.x.x.x
+    ssl_certificate /etc/letsencrypt/live/jenkins.cppalliance.org/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/jenkins.cppalliance.org/privkey.pem;
+    #include snippets/snakeoil.conf;
+    location '/localscripts' {
+        root /var/www;
+        }
+    # External per-user webhooks: https://<host>:8443/ai-review-webhook?key=<client_key>
+    # Translates a valid per-user key to Jenkins's real webhook token without exposing it.
+    # (127.0.0.1 avoids runtime DNS resolution when variables appear in proxy_pass.)
+    location = /ai-review-webhook {
+        if ($ai_review_client = "") {
+            return 403;
+        }
+        if ($ai_review_jenkins_token = "") {
+            return 503;
+        }
+        include /etc/nginx/proxy_params;
+        proxy_pass http://127.0.0.1:8080/generic-webhook-trigger/invoke?token=$ai_review_jenkins_token&client=$ai_review_client;
+        proxy_read_timeout 90s;
+    }
+    location / {
+        include /etc/nginx/proxy_params;
+        proxy_pass http://localhost:8080;
+        proxy_read_timeout 90s;
+    }
+}

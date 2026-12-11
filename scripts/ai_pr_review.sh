@@ -25,6 +25,8 @@
 #   AI_REVIEW_TOPIC    opt-in: repository topic (default ai-review)
 #   AI_REVIEW_FILE     opt-in: file on the default branch (default .github/ai-review)
 #   AI_REVIEW_REPOS    opt-in: regex matched against the repository name (default: none)
+#   AI_REVIEW_EXTRA_ACCOUNTS  regex of extra GitHub accounts (users/orgs) allowed outside ORG
+#                             (repositories still opt in via topic, file, or AI_REVIEW_REPOS)
 #   SKIP_OPT_IN        1 = review even if the repository has not opted in
 #   MODEL              model name; default: first model listed by /v1/models
 #   PROMPT_FILE        system prompt; default: ai_pr_review_prompt.md beside this script
@@ -61,6 +63,7 @@ AI_REVIEW_TOPIC=${AI_REVIEW_TOPIC:-ai-review}
 AI_REVIEW_LABEL=${AI_REVIEW_LABEL:-ai-review}
 AI_REVIEW_FILE=${AI_REVIEW_FILE:-.github/ai-review}
 AI_REVIEW_REPOS=${AI_REVIEW_REPOS:-}
+AI_REVIEW_EXTRA_ACCOUNTS=${AI_REVIEW_EXTRA_ACCOUNTS:-}
 MAX_CONTEXT_CHARS=${MAX_CONTEXT_CHARS:-500000}
 MAX_FILE_CHARS=${MAX_FILE_CHARS:-150000}
 MODEL_TIMEOUT=${MODEL_TIMEOUT:-1800}
@@ -117,7 +120,15 @@ done
 # --- 1. Should this PR be reviewed? -----------------------------------------
 owner=${REPO%%/*}
 name=${REPO#*/}
-if [[ -n ${ORG:-} && ${owner,,} != "${ORG,,}" ]]; then
+extra_account=0
+if [[ -n $AI_REVIEW_EXTRA_ACCOUNTS ]]; then
+  shopt -s nocasematch
+  if [[ $owner =~ $AI_REVIEW_EXTRA_ACCOUNTS ]]; then
+    extra_account=1
+  fi
+  shopt -u nocasematch
+fi
+if (( ! extra_account )) && [[ -n ${ORG:-} && ${owner,,} != "${ORG,,}" ]]; then
   skip "$REPO is not in organization $ORG"
 fi
 
